@@ -33,6 +33,8 @@ class ActiveGuestsSensor(SensorEntity):
     _attr_translation_key = "active"
     _attr_should_poll = False
     _attr_icon = "mdi:account-clock"
+    # Who stayed and until when has no place in the history database or its backups.
+    _unrecorded_attributes = frozenset({"guests"})
 
     def __init__(self, hub: GuestHub, entry_id: str) -> None:
         """Initialize."""

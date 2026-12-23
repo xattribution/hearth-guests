@@ -179,8 +179,12 @@ class EntityRecord:
     # The effective device class (the user's override, else the integration's, else the
     # state's). Used to keep garage doors and gates out of "covers" (rule 5).
     device_class: str | None = None
-    # What a scene or group controls: its state's `entity_id` attribute (rule 6).
+    # What a scene or group controls: its state's `entity_id` attribute (rule 6). Empty for
+    # anything else, for scenes that don't list it (many vendor scenes), and for a group that
+    # is unavailable.
     members: tuple[str, ...] = ()
+    # Made by Home Assistant's group integration, so it has members even when it lists none.
+    is_group: bool = False
 
     @property
     def domain(self) -> str:
@@ -233,7 +237,7 @@ class RegistrySnapshot:
 
 
 def resolve_scope(scope: Scope, snapshot: RegistrySnapshot) -> dict[str, str | None]:
-    """Resolve a scope to {entity_id: area_id}, sorted by entity id (API.md rules 1-5)."""
+    """Resolve a scope to {entity_id: area_id}, sorted by entity id (API.md rules 1-6)."""
     domains = scope.domains
     grants_entry = "locks" in scope.capabilities
     explicit = set(scope.entities)
@@ -265,35 +269,47 @@ def resolve_scope(scope: Scope, snapshot: RegistrySnapshot) -> dict[str, str | N
         ):
             resolved[entity_id] = area_id
 
-    # Rule 6: a scene or group acts on its members, so it may only reach what the pass itself
-    # could. Membership is not transitive here on purpose: one level is what HA acts on.
-    def member_allowed(member: str, via_expansion: bool) -> bool:
-        if member in excluded:
+    # Rule 6: a scene or group acts on its members, and Home Assistant forwards a call through
+    # groups inside groups, so every entity reached that way must be one the pass could reach.
+    def member_allowed(record: EntityRecord, via_expansion: bool) -> bool:
+        if record.entity_id in excluded:
             return False
-        record = snapshot.entities.get(member)
-        domain = record.domain if record else split_entity_id(member)[0]
-        if domain not in domains:
+        if record.domain not in domains:
             return False  # Includes locks without `locks` and every alarm panel.
-        if domain == "cover" and not grants_entry and (record is None or record.is_access_cover):
-            return False  # An unknown cover could be a garage door: rule 5 applies.
+        if record.is_access_cover and not grants_entry:
+            return False  # Rule 5.
         if not via_expansion:
             return True  # Listed explicitly: the owner chose it, wherever its members are.
-        if record is None:
-            return scope.all_areas
         member_area = snapshot.area_of(record)
         return (
-            member in explicit
+            record.entity_id in explicit
             or (record.device_id is not None and record.device_id in devices)
             or scope.all_areas
             or (member_area is not None and member_area in areas)
         )
 
+    def reach_allowed(root: str) -> bool:
+        via_expansion = root not in explicit
+        seen = {root}
+        queue = [root]
+        while queue:
+            record = snapshot.entities.get(queue.pop())
+            if record is None:
+                return False  # Nothing is known about it: it could be anything.
+            if record.entity_id != root and not member_allowed(record, via_expansion):
+                return False
+            if via_expansion and record.domain == "scene" and not record.members:
+                return False  # A scene that doesn't say what it changes can't be checked.
+            if record.is_group and not record.members:
+                return False  # Unavailable: its members are only known again once it's back.
+            for member in record.members:
+                if member not in seen:
+                    seen.add(member)
+                    queue.append(member)
+        return True
+
     for entity_id in list(resolved):
-        members = snapshot.entities[entity_id].members
-        if not members:
-            continue
-        via_expansion = entity_id not in explicit
-        if not all(member_allowed(m, via_expansion) for m in members):
+        if not reach_allowed(entity_id):
             del resolved[entity_id]
 
     return dict(sorted(resolved.items()))
@@ -412,7 +428,10 @@ def _number(value: Any) -> float:
     number = _finite(value)
     if number is None:
         raise ActionError("bad_value", "value must be a number")
-    return float(number)
+    try:
+        return float(number)
+    except OverflowError:
+        raise ActionError("bad_value", "value is out of range") from None
 
 
 def _percent(value: Any) -> int:

@@ -1,4 +1,4 @@
-"""Tests for the bad-token limiter, the LAN address check and APK storage."""
+"""Tests for the rate limits, the LAN address check and APK storage."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 from hearth_guests.apk import ApkError, ApkStore
-from hearth_guests.const import APK_MAX_CHUNK, APK_MAX_SIZE
-from hearth_guests.netcheck import is_lan_address
-from hearth_guests.ratelimit import BadTokenLimiter
+from hearth_guests.const import ACTION_BURST, ACTION_RATE, APK_MAX_CHUNK, APK_MAX_SIZE
+from hearth_guests.netcheck import home_networks, is_lan_address
+from hearth_guests.ratelimit import ActionLimiter, BadTokenLimiter
 
 
 class FakeClock:
@@ -69,6 +69,25 @@ def test_limiter_memory_is_bounded() -> None:
     assert len(limiter._failures) <= 4096  # noqa: SLF001
 
 
+def test_actions_have_a_burst_then_a_steady_rate() -> None:
+    """A pass can tap quickly; a script runs into the steady rate, and only that pass does."""
+    clock = FakeClock()
+    limiter = ActionLimiter(clock=clock)
+    assert all(limiter.allow("sam") for _ in range(ACTION_BURST))
+    assert not limiter.allow("sam")
+    assert limiter.allow("alex")
+    clock.now += 1
+    assert [limiter.allow("sam") for _ in range(int(ACTION_RATE) + 1)] == [
+        *[True] * int(ACTION_RATE),
+        False,
+    ]
+    # Waiting longer never saves up more than the burst.
+    clock.now += 24 * 3600
+    assert sum(limiter.allow("sam") for _ in range(ACTION_BURST * 2)) == ACTION_BURST
+    limiter.forget("sam")
+    limiter.forget("nobody")
+
+
 # --- LAN check ---------------------------------------------------------------------------
 
 
@@ -105,11 +124,56 @@ def test_lan_addresses(remote: str) -> None:
         "224.0.0.1",
         "not-an-ip",
         "192.168.1.20:8123",
+        # Not reachable as such, but anyone on the internet can come from the first two.
+        "2002:808:808::1",  # 6to4
+        "2001:0:808:808::1",  # Teredo
+        "198.18.0.1",
+        "192.0.2.10",
+        "240.0.0.1",
     ],
 )
 def test_non_lan_addresses(remote: str | None) -> None:
     """Public, unparseable and missing addresses are not LAN."""
     assert not is_lan_address(remote)
+
+
+# 2000::/16 is global unicast space nobody has been given.
+HOME = "2000:0:0:a::5"
+
+
+def _adapter(*ipv6: tuple[str, int], enabled: bool = True) -> dict:
+    """An adapter as the network integration describes it."""
+    return {
+        "name": "eth0",
+        "enabled": enabled,
+        "ipv4": [{"address": "192.168.1.5", "network_prefix": 24}],
+        "ipv6": [
+            {"address": a, "flowinfo": 0, "scope_id": 0, "network_prefix": p} for a, p in ipv6
+        ],
+    }
+
+
+def test_public_ipv6_on_the_home_network_is_lan() -> None:
+    """A phone on the home Wi-Fi often comes from a public address with the home's prefix."""
+    home = home_networks([_adapter(("fe80::1", 64), (HOME, 64))])
+    assert is_lan_address("2000:0:0:a:1234::9", home)
+    assert is_lan_address("2000:0:0:a:1234::9%wlan0", home)
+    # The same address is a stranger's without the home's networks, and other prefixes always
+    # are: the neighbor's, and one of the same provider's.
+    assert not is_lan_address("2000:0:0:a:1234::9")
+    assert not is_lan_address("2000:0:0:b::9", home)
+    assert not is_lan_address("2001:4860:4860::8888", home)
+    assert not is_lan_address("8.8.8.8", home)
+    assert not is_lan_address(None, home)
+
+
+def test_only_real_home_networks_count() -> None:
+    """Disabled adapters and prefixes wider than one link are not the home."""
+    assert home_networks([_adapter((HOME, 64), enabled=False)]) == ()
+    assert home_networks([_adapter((HOME, 48), (HOME, 56), (HOME, 0))]) == ()
+    assert home_networks([_adapter(("not-an-ip", 64)), {"name": "lo", "enabled": True}]) == ()
+    # An address of its own says nothing about who else is on the link.
+    assert not is_lan_address("2000:0:0:a::9", home_networks([_adapter((HOME, 128))]))
 
 
 # --- APK store ---------------------------------------------------------------------------

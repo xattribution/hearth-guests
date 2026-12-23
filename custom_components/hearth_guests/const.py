@@ -11,12 +11,18 @@ from typing import Final
 
 DOMAIN: Final = "hearth_guests"
 NAME: Final = "Foyer Guests"
-VERSION: Final = "0.3.0"
+VERSION: Final = "0.4.0"
 
 # Bump together with API.md and the app's GuestApi.kt.
 API_VERSION: Final = 1
 # Additive capabilities clients can check in hearth_guests/info (API.md, "Features").
-FEATURES: Final = ("remote_passes", "access_covers_need_locks", "scope_member_check", "web_app")
+FEATURES: Final = (
+    "remote_passes",
+    "access_covers_need_locks",
+    "scope_member_check",
+    "scope_nested_members",
+    "web_app",
+)
 
 # Config entry options.
 CONF_LAN_ONLY: Final = "lan_only"
@@ -29,6 +35,7 @@ STORAGE_DIR: Final = "hearth_guests"  # Directory inside .storage for the shared
 
 # Passes.
 PURGE_AFTER: Final = timedelta(days=30)
+MAX_PASS_LIFE: Final = timedelta(days=3653)  # Ten years; a pass for longer has no end date.
 MAX_NAME_LENGTH: Final = 64
 ACTIVITY_MAX: Final = 200
 LAST_SEEN_SAVE_DELAY: Final = 10  # seconds; debounced save for activity / last_seen
@@ -37,8 +44,16 @@ LAST_SEEN_SAVE_DELAY: Final = 10  # seconds; debounced save for activity / last_
 HEADER_GUEST_TOKEN: Final = "X-Hearth-Guest"
 MAX_TOKEN_LENGTH: Final = 256
 MAX_ACTION_BODY: Final = 4 * 1024
+ACTION_BODY_TIMEOUT: Final = 10  # seconds
 SSE_PING_INTERVAL: Final = 25  # seconds
+SSE_WRITE_TIMEOUT: Final = 10  # seconds; a client that stops reading is cut off
 SSE_QUEUE_SIZE: Final = 512
+# A group can share one link. Past this the oldest stream is closed, and its page reconnects, so
+# the cap has to stay far above the pages people really have open.
+MAX_STREAMS_PER_PASS: Final = 64
+# Guest actions per pass: a burst, then a steady rate.
+ACTION_BURST: Final = 30
+ACTION_RATE: Final = 3.0  # per second
 
 # Bad-token rate limit: 10 failures in 10 minutes block the IP for 15 minutes.
 RATE_LIMIT_FAILURES: Final = 10

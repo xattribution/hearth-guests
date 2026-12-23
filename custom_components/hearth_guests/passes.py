@@ -13,7 +13,7 @@ import hmac
 import secrets
 from typing import Any, Final
 
-from .const import MAX_NAME_LENGTH, MAX_TOKEN_LENGTH, PURGE_AFTER
+from .const import MAX_NAME_LENGTH, MAX_PASS_LIFE, MAX_TOKEN_LENGTH, PURGE_AFTER
 from .scope import Scope
 
 STATUS_ACTIVE: Final = "active"
@@ -24,6 +24,7 @@ STATUS_EXPIRED: Final = "expired"
 UNSET: Final[Any] = object()
 
 _ID_ATTEMPTS = 20
+_TOO_LONG = "a pass can last at most ten years; for longer, leave out the end date"
 
 
 class PassError(ValueError):
@@ -50,15 +51,30 @@ def parse_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str):
         raise PassError("expected an ISO 8601 date-time")
     try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as err:
+        return utc_seconds(datetime.fromisoformat(value))
+    except (ValueError, OverflowError) as err:
         raise PassError(f"invalid date-time: {value}") from err
-    return utc_seconds(parsed)
 
 
 def format_datetime(value: datetime | None) -> str | None:
     """Serialize a datetime as ISO 8601 (or None)."""
     return value.isoformat() if value is not None else None
+
+
+def _end_after(start: datetime, minutes: int) -> datetime:
+    """`start` plus some minutes, however many were asked for."""
+    try:
+        return start + timedelta(minutes=minutes)
+    except OverflowError:
+        raise PassError(_TOO_LONG) from None
+
+
+def _check_end(expires_at: datetime, now: datetime) -> datetime:
+    """An end date a pass may have: at most MAX_PASS_LIFE away."""
+    expires_at = utc_seconds(expires_at)
+    if expires_at > now + MAX_PASS_LIFE:
+        raise PassError(_TOO_LONG)
+    return expires_at
 
 
 def clean_name(name: Any) -> str:
@@ -222,7 +238,10 @@ class PassBook:
         """
         if not token or len(token) > MAX_TOKEN_LENGTH:
             return None
-        candidate = token.encode()
+        try:
+            candidate = token.encode()
+        except UnicodeEncodeError:
+            return None  # Header bytes that aren't text.
         found: Pass | None = None
         for pass_ in self.passes.values():
             if hmac.compare_digest(pass_.token.encode(), candidate):
@@ -258,9 +277,9 @@ class PassBook:
                 raise PassError("duration_minutes must be an integer")
             if duration_minutes <= 0:
                 raise PassError("duration_minutes must be positive")
-            expires_at = now + timedelta(minutes=duration_minutes)
-        elif expires_at is not None:
-            expires_at = utc_seconds(expires_at)
+            expires_at = _end_after(now, duration_minutes)
+        if expires_at is not None:
+            expires_at = _check_end(expires_at, now)
             if expires_at <= now:
                 raise PassError("expires_at must be in the future")
         if not isinstance(remote, bool):
@@ -280,7 +299,7 @@ class PassBook:
     def _set_expiry(self, pass_: Pass, expires_at: datetime | None, now: datetime) -> None:
         """Change the expiry; announce it again only if the pass newly becomes expired."""
         was_expired = pass_.is_expired(now)
-        pass_.expires_at = utc_seconds(expires_at) if expires_at is not None else None
+        pass_.expires_at = expires_at
         pass_.expiry_notified = (
             pass_.expiry_notified and was_expired and pass_.is_expired(now)
         )
@@ -306,6 +325,8 @@ class PassBook:
             raise PassError("remote must be a boolean")
         if scope is not UNSET and not isinstance(scope, Scope):
             raise PassError("invalid scope")
+        if expires_at is not UNSET and expires_at is not None:
+            expires_at = _check_end(expires_at, now)
         # All validated; apply.
         pass_.name = new_name
         if scope is not UNSET:
@@ -326,8 +347,8 @@ class PassBook:
         pass_ = self.get(pass_id)
         if pass_.expires_at is None:
             return pass_
-        new_expiry = max(now, pass_.expires_at) + timedelta(minutes=minutes)
-        self._set_expiry(pass_, max(new_expiry, now), now)
+        new_expiry = _end_after(max(now, pass_.expires_at), minutes)
+        self._set_expiry(pass_, _check_end(max(new_expiry, now), now), now)
         return pass_
 
     def rotate(self, pass_id: str) -> Pass:
@@ -364,7 +385,7 @@ class PassBook:
         stale = [
             p
             for p in self.passes.values()
-            if p.expires_at is not None and p.expires_at + PURGE_AFTER <= now
+            if p.expires_at is not None and p.expires_at <= now - PURGE_AFTER
         ]
         for pass_ in stale:
             del self.passes[pass_.id]

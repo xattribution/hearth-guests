@@ -564,3 +564,123 @@ def test_explicit_groups_keep_their_members_rooms_but_not_their_rights() -> None
     assert "light.everywhere" not in resolve_scope(excluded, snapshot)
     scene = Scope(capabilities=("lights", "scenes"), entities=("scene.arrive",))
     assert resolve_scope(scene, snapshot) == {}
+
+
+def _nested_home() -> RegistrySnapshot:
+    """Groups inside groups, a scene naming a group, a cycle and a vendor scene."""
+    return RegistrySnapshot.build(
+        entities=[
+            {"entity_id": "light.living", "area_id": "living"},
+            {"entity_id": "light.office", "area_id": "office"},
+            {"entity_id": "cover.blinds", "area_id": "living", "device_class": "shade"},
+            {"entity_id": "cover.garage", "area_id": "garage", "device_class": "garage"},
+            # A cover group has no device class of its own.
+            {
+                "entity_id": "cover.garage_doors",
+                "area_id": "living",
+                "members": ("cover.garage",),
+            },
+            {
+                "entity_id": "cover.all_covers",
+                "area_id": "living",
+                "members": ("cover.blinds", "cover.garage_doors"),
+            },
+            {
+                "entity_id": "light.upstairs",
+                "area_id": "living",
+                "members": ("light.living", "light.office"),
+            },
+            {
+                "entity_id": "light.house",
+                "area_id": "living",
+                "members": ("light.upstairs",),
+            },
+            {
+                "entity_id": "light.loop_a",
+                "area_id": "living",
+                "members": ("light.loop_b", "light.living"),
+            },
+            {"entity_id": "light.loop_b", "area_id": "living", "members": ("light.loop_a",)},
+            {
+                "entity_id": "scene.evening",
+                "area_id": "living",
+                "members": ("light.living", "cover.all_covers"),
+            },
+            {
+                "entity_id": "scene.stale",
+                "area_id": "living",
+                "members": ("light.living", "light.removed"),
+            },
+            {"entity_id": "scene.vendor", "area_id": "living"},
+        ],
+        areas={"living": "Living", "office": "Office", "garage": "Garage"},
+    )
+
+
+@pytest.mark.parametrize("entity_id", ["cover.garage_doors", "cover.all_covers", "scene.evening"])
+def test_a_garage_door_stays_shut_however_deep_the_group(entity_id: str) -> None:
+    """Rules 5 and 6: the group, the group of groups and the scene all reach the garage."""
+    caps = ("lights", "covers", "scenes")
+    snapshot = _nested_home()
+    everywhere = resolve_scope(Scope(capabilities=caps, all_areas=True), snapshot)
+    assert entity_id not in everywhere
+    assert "cover.blinds" in everywhere
+    assert resolve_scope(Scope(capabilities=caps, entities=(entity_id,)), snapshot) == {}
+    with_locks = Scope(capabilities=(*caps, "locks"), all_areas=True)
+    assert entity_id in resolve_scope(with_locks, snapshot)
+
+
+def test_nested_light_groups_stay_inside_the_granted_areas() -> None:
+    """Rule 6: a group of groups in a granted room can't reach another room's lights."""
+    snapshot = _nested_home()
+    living = resolve_scope(Scope(capabilities=("lights",), areas=("living",)), snapshot)
+    assert "light.house" not in living
+    listed = Scope(capabilities=("lights",), entities=("light.house",))
+    assert "light.house" in resolve_scope(listed, snapshot)
+    without_office = Scope(
+        capabilities=("lights",), entities=("light.house",), exclude=("light.office",)
+    )
+    assert resolve_scope(without_office, snapshot) == {}
+
+
+def test_groups_that_contain_each_other_resolve() -> None:
+    """A cycle ends, and doesn't hide the members around it."""
+    living = resolve_scope(Scope(capabilities=("lights",), areas=("living",)), _nested_home())
+    assert {"light.loop_a", "light.loop_b"} <= living.keys()
+
+
+def test_unknown_members_are_refused() -> None:
+    """A member Home Assistant knows nothing about could be anything."""
+    snapshot = _nested_home()
+    caps = ("lights", "scenes")
+    assert "scene.stale" not in resolve_scope(Scope(capabilities=caps, all_areas=True), snapshot)
+    assert resolve_scope(Scope(capabilities=caps, entities=("scene.stale",)), snapshot) == {}
+
+
+def test_scenes_that_hide_what_they_change_need_to_be_picked() -> None:
+    """A vendor scene without a member list never comes along with a room or the whole home."""
+    snapshot = _nested_home()
+    for scope in (
+        Scope(capabilities=("scenes",), areas=("living",)),
+        Scope(capabilities=("scenes",), all_areas=True),
+    ):
+        assert "scene.vendor" not in resolve_scope(scope, snapshot)
+    picked = Scope(capabilities=("scenes",), entities=("scene.vendor",))
+    assert resolve_scope(picked, snapshot) == {"scene.vendor": "living"}
+
+
+def test_a_group_that_lists_no_members_is_left_out() -> None:
+    """An unavailable group could hold anything, picked or not, and inside others too."""
+    snapshot = RegistrySnapshot.build(
+        entities=[
+            {"entity_id": "light.group", "area_id": "living", "is_group": True},
+            {"entity_id": "light.outer", "area_id": "living", "members": ("light.group",)},
+            {"entity_id": "light.lamp", "area_id": "living"},
+        ],
+        areas={"living": "Living"},
+    )
+    for scope in (
+        Scope(capabilities=("lights",), areas=("living",)),
+        Scope(capabilities=("lights",), entities=("light.group", "light.outer", "light.lamp")),
+    ):
+        assert resolve_scope(scope, snapshot) == {"light.lamp": "living"}

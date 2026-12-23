@@ -20,8 +20,8 @@
   --faint: rgba(246, 241, 234, 0.38);
   --ember: #ff9f43;
   --ember-soft: rgba(255, 159, 67, 0.18);
-  --amber: #ffc94a;
-  --amber-soft: rgba(255, 201, 74, 0.17);
+  --light: #ffdf2b;
+  --light-soft: rgba(255, 223, 43, 0.17);
   --cool: #5ac8fa;
   --cool-soft: rgba(90, 200, 250, 0.16);
   --danger: #ff5f57;
@@ -109,7 +109,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   transition: background-color 0.25s ease, border-color 0.25s ease, transform 0.15s ease;
 }
 .tile.on { background: var(--ember-soft); border-color: rgba(255, 159, 67, 0.28); }
-.tile.light.on { background: var(--amber-soft); border-color: rgba(255, 201, 74, 0.3); }
+.tile.light.on { background: var(--light-soft); border-color: rgba(255, 223, 43, 0.3); }
 .tile.cool { background: var(--cool-soft); border-color: rgba(90, 200, 250, 0.28); }
 .tile.unavailable { opacity: 0.5; }
 .tile.armed { border-color: var(--ember); box-shadow: 0 0 0 1px var(--ember), 0 10px 30px rgba(0, 0, 0, 0.25); }
@@ -127,7 +127,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   transition: background-color 0.25s ease, color 0.25s ease;
 }
 .tile.on .bubble { background: var(--ember); color: #1d1209; }
-.tile.light.on .bubble { background: var(--amber); color: #2a1d02; }
+.tile.light.on .bubble { background: var(--light); color: #2a1d02; }
 .tile.cool .bubble { background: var(--cool); color: #04202c; }
 .tile.heat .bubble { background: var(--ember); color: #1d1209; }
 .labels { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
@@ -168,7 +168,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   background: linear-gradient(to right, var(--fill, var(--ember)) 0 var(--pct), rgba(255, 244, 230, 0.12) var(--pct) 100%);
   touch-action: pan-y;
 }
-.tile.light .range { --fill: var(--amber); }
+.tile.light .range { --fill: var(--light); }
 .range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 30px; height: 30px; border-radius: 50%; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.4); }
 .range::-moz-range-thumb { width: 28px; height: 28px; border: 0; border-radius: 50%; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.4); }
 .range::-moz-range-track { background: transparent; }
@@ -218,6 +218,10 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   var API = "/api/hearth_guests";
   var TOKEN_KEY = "hearth_guest_token";
   var POLL_MS = 5000;
+  var STREAM_SILENT_MS = 60000; // the server pings every 25 s: silent this long, the stream is dead
+  var WAKE_STALE_MS = 30000;    // back on screen with data older than this: fetch it again
+  var SESSION_TIMEOUT_MS = 15000;
+  var APP_ID = "com.xattribution.hearth";
   var SVG_NS = "http://www.w3.org/2000/svg";
 
   // ---- state ---------------------------------------------------------------------------
@@ -230,7 +234,9 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   var ended = false;
   var appInfo = null;          // app.json payload on Android, when an APK is shared
   var live = false;
-  var streamCtrl = null;
+  var stream = null;           // the open event stream: { ctrl, reader }
+  var lastData = 0;            // when the stream last brought something (pings count)
+  var syncing = false;
   var streamFails = 0;
   var reconnectTimer = null;
   var pollTimer = null;
@@ -293,7 +299,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     unlock: ["M6.5 11h11v9.5h-11z", "M8.5 11V7.5a3.5 3.5 0 0 1 6.8-1.2"],
     blinds: ["M4 4h16", "M5.5 4v12h13V4", "M5.5 8h13", "M5.5 12h13", "M12 16v4"],
     music: ["M9 18V5.5l11-2V16", "M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0z", "M20 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"],
-    sparkle: ["M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z", "M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"],
+    palette: ["M12 3a9 9 0 0 0 0 18c1.1 0 1.5-.8 1.5-1.5 0-.9-.6-1.2-.6-2 0-.8.7-1.5 1.6-1.5H17a4 4 0 0 0 4-4c0-5-4-9-9-9z", "M7.5 11.5h.01", "M10 7.5h.01", "M15 7.5h.01"],
     clock: ["M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z", "M12 7v5l3 2"],
     wifi: ["M2.5 9a14 14 0 0 1 19 0", "M5.5 12.5a9.5 9.5 0 0 1 13 0", "M8.7 16a5 5 0 0 1 6.6 0", "M12 19.5h.01"],
     qr: ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h2v2h-2z", "M18 14h2", "M14 18h2", "M18 18h2v2"],
@@ -351,7 +357,8 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       headers: headers,
       body: options.body,
       cache: "no-store",
-      credentials: "omit"
+      credentials: "omit",
+      signal: options.signal
     }).then(function (res) {
       return res.json().catch(function () { return null; }).then(function (data) {
         if (!res.ok) throw new ApiError(res.status, data);
@@ -368,14 +375,27 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     if (err.status === 401) { forgetToken(); showEnded("invalid"); return true; }
     if (err.status === 403 && (err.code === "expired" || err.code === "paused")) { showEnded(err.code); return true; }
     if (err.status === 403 && err.code === "lan_only") { showBlocked("lan"); return true; }
-    if (err.status === 429) { showBlocked("rate"); return true; }
+    if (err.status === 429 && err.code !== "too_fast") { showBlocked("rate"); return true; }
     return false;
   }
 
   // ---- session -------------------------------------------------------------------------
   function loadSession() {
-    return api("/guest/session").then(applySession);
+    // A request on a connection that died while the phone slept can hang for minutes.
+    var ctrl = newAbort();
+    var timer = ctrl && setTimeout(function () { ctrl.abort(); }, SESSION_TIMEOUT_MS);
+    var asked = token;
+    return api("/guest/session", { signal: ctrl ? ctrl.signal : undefined }).then(function (data) {
+      clearTimeout(timer);
+      if (asked === token) applySession(data);
+    }, function (err) {
+      clearTimeout(timer);
+      if (asked !== token) return; // about a link that has been replaced since
+      throw err;
+    });
   }
+
+  function newAbort() { return typeof AbortController === "function" ? new AbortController() : null; }
 
   function scheduleSessionReload() {
     clearTimeout(sessionReloadTimer);
@@ -472,7 +492,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   }
 
   function stopAll() {
-    if (streamCtrl) { try { streamCtrl.abort(); } catch (e) { /* ignore */ } streamCtrl = null; }
+    dropStream();
     clearTimeout(reconnectTimer);
     clearTimeout(sessionReloadTimer);
     stopPolling();
@@ -535,7 +555,10 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     app.appendChild(header);
 
     if (appInfo && token) {
-      var deepLink = "hearth://guest?b=" + encodeURIComponent(location.origin) + "&t=" + encodeURIComponent(token);
+      // An intent link names the app: any app can claim hearth://, and would get the token.
+      var deepLink = "intent://guest?b=" + encodeURIComponent(location.origin) + "&t=" + encodeURIComponent(token) +
+        "#Intent;scheme=hearth;package=" + APP_ID +
+        ";S.browser_fallback_url=" + encodeURIComponent(location.origin + API + "/app.apk") + ";end";
       app.appendChild(h("div", { class: "app-links" },
         h("a", { class: "btn primary", href: deepLink }, icon("open"), "Open in Foyer"),
         h("a", { class: "btn", href: API + "/app.apk", download: "hearth.apk" }, icon("android"), "Get the Android app")));
@@ -590,6 +613,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       case "bad_value": return "That setting isn't available.";
       case "failed": return "Couldn't reach " + name + ".";
       case "network": return "Connection problem. Try again.";
+      case "too_fast": return "Too many changes at once. Try again in a few seconds.";
       default: return "Something went wrong. Try again.";
     }
   }
@@ -952,7 +976,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   // Scenes: one "Run" button.
   function sceneTile(e0) {
     var id = e0.entity_id;
-    var top = head("sparkle", true);
+    var top = head("palette", true);
     var run = h("button", { class: "run", type: "button", "aria-label": "Run " + e0.name, text: "Run" });
     var el = h("div", { class: "tile scene" }, top.el, run);
     var doneTimer = null;
@@ -971,14 +995,15 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       el: el,
       update: function (e) {
         top.name.textContent = e.name;
-        if (!doneTimer || !el.classList.contains("on")) top.status.textContent = unavailable(e) ? "Unavailable" : "Scene";
-        run.disabled = unavailable(e);
+        var gone = e.state === "unavailable"; // "unknown" only means it was never run
+        if (!doneTimer || !el.classList.contains("on")) top.status.textContent = gone ? "Unavailable" : "Scene";
+        run.disabled = gone;
       }
     };
   }
 
   function infoTile(e0) {
-    var top = head("sparkle");
+    var top = head("power");
     var el = h("div", { class: "tile" }, top.el);
     return { el: el, update: function (e) { top.name.textContent = e.name; top.status.textContent = titleCase(e.state); } };
   }
@@ -1018,14 +1043,15 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   function connectStream() {
     if (ended || !token) return;
     clearTimeout(reconnectTimer);
-    if (streamCtrl) { try { streamCtrl.abort(); } catch (e) { /* ignore */ } }
-    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
-    streamCtrl = ctrl;
+    dropStream();
+    var self = { ctrl: newAbort(), reader: null };
+    stream = self;
+    lastData = Date.now();
     fetch(API + "/guest/events", {
       headers: { "X-Hearth-Guest": token, "Accept": "text/event-stream" },
       cache: "no-store",
       credentials: "omit",
-      signal: ctrl ? ctrl.signal : undefined
+      signal: self.ctrl ? self.ctrl.signal : undefined
     }).then(function (res) {
       if (!res.ok) {
         return res.json().catch(function () { return null; }).then(function (data) {
@@ -1035,15 +1061,17 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       if (!res.body || typeof res.body.getReader !== "function" || typeof TextDecoder !== "function") {
         throw new Error("streaming unsupported");
       }
+      if (stream !== self) return;
       streamFails = 0;
       stopPolling();
       setLive(true);
-      var reader = res.body.getReader();
+      var reader = self.reader = res.body.getReader();
       var decoder = new TextDecoder();
       var buffer = "";
       function pump() {
         return reader.read().then(function (chunk) {
-          if (chunk.done) return;
+          if (chunk.done || stream !== self) return;
+          lastData = Date.now();
           buffer += decoder.decode(chunk.value, { stream: true }).replace(/\r/g, "");
           var idx;
           while ((idx = buffer.indexOf("\n\n")) >= 0) {
@@ -1056,19 +1084,31 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       }
       return pump();
     }).then(function () {
-      streamClosed(ctrl, false);
+      streamClosed(self, false);
     }, function (err) {
-      if (err instanceof ApiError && handleFatal(err)) return;
-      streamClosed(ctrl, true);
+      if (stream === self && err instanceof ApiError && handleFatal(err)) return;
+      streamClosed(self, true);
     });
   }
 
-  function streamClosed(ctrl, failed) {
-    if (ended || (ctrl && ctrl.signal.aborted) || streamCtrl !== ctrl) return;
+  function dropStream() {
+    var old = stream;
+    stream = null;
+    if (!old) return;
+    try {
+      if (old.ctrl) old.ctrl.abort();
+      else if (old.reader) old.reader.cancel().catch(function () { /* already closed */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  function streamClosed(which, failed) {
+    if (ended || stream !== which) return;
+    stream = null;
     setLive(false);
     streamFails = failed ? streamFails + 1 : Math.max(streamFails, 1);
     if (streamFails >= 3) startPolling();
     var delay = Math.min(30000, 1000 * Math.pow(2, Math.min(streamFails, 5))) * (0.75 + Math.random() * 0.5);
+    clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(function () {
       if (document.hidden && !pollTimer) return; // reconnect when the page is visible again
       resync();
@@ -1076,10 +1116,25 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   }
 
   function resync() {
-    loadSession().then(connectStream, function (err) {
+    if (syncing) return;
+    syncing = true;
+    loadSession().then(function () {
+      syncing = false;
+      connectStream();
+    }, function (err) {
+      syncing = false;
       if (handleFatal(err)) return;
-      streamClosed(streamCtrl, true);
+      streamClosed(stream, true);
     });
+  }
+
+  // The page only reads, so a connection that died (the phone slept, or left the Wi-Fi) raises no
+  // error, and "Live" would stay up over old lock and light states. Silence is what tells.
+  function refresh() {
+    clearTimeout(reconnectTimer);
+    dropStream();
+    setLive(false);
+    resync();
   }
 
   function startPolling() {
@@ -1093,12 +1148,19 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   }
 
-  document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && !ended && session && !live) {
-      clearTimeout(reconnectTimer);
-      resync();
-    }
+  function silentFor(ms) { return Date.now() - lastData > ms; }
+  function onWake() {
+    if (!document.hidden && !ended && session && (!live || silentFor(WAKE_STALE_MS))) refresh();
+  }
+  document.addEventListener("visibilitychange", onWake);
+  window.addEventListener("pageshow", onWake);
+  window.addEventListener("online", onWake);
+  // A new link opened in this tab only changes the fragment, so the page doesn't load again.
+  window.addEventListener("hashchange", function () {
+    var next = readToken();
+    if (next && (next !== token || ended)) { token = next; restart(); }
   });
+  setInterval(function () { if (stream && silentFor(STREAM_SILENT_MS)) refresh(); }, 10000);
 
   // ---- Android app offer ------------------------------------------------------------------
   function checkApp() {

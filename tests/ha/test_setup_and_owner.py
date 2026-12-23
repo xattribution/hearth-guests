@@ -114,6 +114,8 @@ async def test_pass_lifecycle(
     assert [e.data for e in created] == [{"pass_id": pass_["id"], "name": "Sam"}]
     await hass.async_block_till_done()
     state = hass.states.get("sensor.hearth_guests_active")
+    # Live for automations, never in the history database.
+    assert "guests" in state.state_info["unrecorded_attributes"]
     assert state.state == "1"
     assert state.attributes["guests"] == [
         {"name": "Sam", "expires_at": pass_["expires_at"]}
@@ -187,6 +189,27 @@ async def test_invalid_input(ws: WsCall) -> None:
         assert msg["error"]["code"] == "invalid_format", msg
 
 
+async def test_far_dates(
+    hass: HomeAssistant, entry: MockConfigEntry, ws: WsCall, hass_storage: dict[str, Any]
+) -> None:
+    """The year 9999 is refused with a reason, and one stored earlier doesn't stop setup."""
+    create = {"type": "hearth_guests/passes/create", "name": "Far", "scope": SCOPE}
+    for when in ({"expires_at": "9999-12-31T23:59:59+00:00"}, {"duration_minutes": 10**12}):
+        msg = await ws({**create, **when})
+        assert msg["error"]["code"] == "invalid_format"
+        assert "ten years" in msg["error"]["message"]
+    msg = await ws({**create, "duration_minutes": 60})
+    assert msg["success"]
+    assert len((await ws({"type": "hearth_guests/passes/list"}))["result"]["passes"]) == 1
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    stored = hass_storage[STORAGE_KEY]["data"]["passes"]
+    stored[0]["expires_at"] = "9999-12-31T23:59:59+00:00"
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.LOADED
+    assert (await ws({**create, "duration_minutes": 60}))["success"]
+
+
 async def test_requires_admin(
     hass: HomeAssistant,
     entry: MockConfigEntry,
@@ -251,8 +274,22 @@ async def test_garage_doors_need_locks(
 
     assert await preview(["covers"]) == {blinds}
     assert {blinds, garage, "cover.gate"} <= await preview(["covers", "locks"])
+
+    # A group of groups reaches the garage too (rule 6): the live states list the members.
+    inner = ent_reg.async_get_or_create(
+        "cover", "test", "doors", suggested_object_id="doors"
+    ).entity_id
+    outer = ent_reg.async_get_or_create(
+        "cover", "test", "all", suggested_object_id="all"
+    ).entity_id
+    for entity_id, members in ((inner, [garage]), (outer, [blinds, inner])):
+        ent_reg.async_update_entity(entity_id, area_id=home["living"])
+        hass.states.async_set(entity_id, "closed", {"entity_id": members})
+    assert await preview(["covers"]) == {blinds}
+    assert {inner, outer} <= await preview(["covers", "locks"])
     info = await ws({"type": "hearth_guests/info"})
     assert "access_covers_need_locks" in info["result"]["features"]
+    assert "scope_nested_members" in info["result"]["features"]
     assert "web_app" in info["result"]["features"]
 
 

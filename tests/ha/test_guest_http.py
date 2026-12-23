@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
 from datetime import timedelta
 import hashlib
+import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -12,14 +15,28 @@ import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
+    async_fire_time_changed,
     async_mock_service,
 )
 
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.util import dt as dt_util
 
-from custom_components.hearth_guests.const import DOMAIN, EVENT_ACTION
+from custom_components.hearth_guests.const import (
+    ACTION_BURST,
+    DOMAIN,
+    EVENT_ACTION,
+    MAX_ACTION_BODY,
+    MAX_STREAMS_PER_PASS,
+    RATE_LIMIT_FAILURES,
+)
+from custom_components.hearth_guests.views import request_is_lan
 
 from .conftest import WsCall, read_event
 
@@ -232,6 +249,232 @@ async def test_action_service_failure(
     assert await resp.json() == {"error": "failed"}
 
 
+@pytest.mark.parametrize("error", [TimeoutError("no answer"), ConnectionError("no route")])
+async def test_action_service_that_gives_up(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+    error: Exception,
+) -> None:
+    """A lock that didn't answer is a failure, and isn't in the activity list as unlocked."""
+
+    async def fail(call: ServiceCall) -> None:
+        raise error
+
+    hass.services.async_register("lock", "unlock", fail)
+    pass_ = await _create(ws, scope={"capabilities": ["locks"], "all_areas": True})
+    client = await hass_client_no_auth()
+    resp = await client.post(
+        ACTION,
+        json={"entity_id": home["lock"], "action": "unlock"},
+        headers=_h(pass_["token"]),
+    )
+    assert (resp.status, await resp.json()) == (502, {"error": "failed"})
+    assert (await ws({"type": "hearth_guests/activity"}))["result"]["activity"] == []
+
+
+async def test_action_still_running_counts_as_done(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """A slow lock answers ok once the wait is over, and is recorded."""
+    done = asyncio.Event()
+
+    async def slow(call: ServiceCall) -> None:
+        await done.wait()
+
+    hass.services.async_register("lock", "unlock", slow)
+    pass_ = await _create(ws, scope={"capabilities": ["locks"], "all_areas": True})
+    client = await hass_client_no_auth()
+    with patch("custom_components.hearth_guests.hub.SERVICE_CALL_TIMEOUT", 0.05):
+        resp = await client.post(
+            ACTION,
+            json={"entity_id": home["lock"], "action": "unlock"},
+            headers=_h(pass_["token"]),
+        )
+    assert resp.status == 200
+    activity = (await ws({"type": "hearth_guests/activity"}))["result"]["activity"]
+    assert [a["action"] for a in activity] == ["unlock"]
+    done.set()
+
+
+async def test_hanging_up_does_not_hide_an_action(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """A guest who closes the page before a slow lock answers is still in the activity list."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(call: ServiceCall) -> None:
+        started.set()
+        await release.wait()
+
+    hass.services.async_register("lock", "unlock", slow)
+    events = async_capture_events(hass, EVENT_ACTION)
+    pass_ = await _create(ws, scope={"capabilities": ["locks"], "all_areas": True})
+    client = await hass_client_no_auth()
+    url = client.make_url(ACTION)
+    body = json.dumps({"entity_id": home["lock"], "action": "unlock"}).encode()
+    _, writer = await asyncio.open_connection(url.host, url.port)
+    writer.write(
+        f"POST {ACTION} HTTP/1.1\r\nHost: x\r\nX-Hearth-Guest: {pass_['token']}\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    await started.wait()
+    writer.close()
+    await asyncio.sleep(0.1)  # Home Assistant notices, and cancels the request.
+    release.set()
+    await hass.async_block_till_done()
+    activity = (await ws({"type": "hearth_guests/activity"}))["result"]["activity"]
+    assert [a["action"] for a in activity] == ["unlock"]
+    assert len(events) == 1
+
+
+async def test_an_action_outlasts_a_reload(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+    hass_storage: dict[str, Any],
+) -> None:
+    """It is recorded by the hub that is loaded now; the old one never saves its passes again."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(call: ServiceCall) -> None:
+        started.set()
+        await release.wait()
+
+    hass.services.async_register("lock", "unlock", slow)
+    pass_ = await _create(ws, scope={"capabilities": ["locks"], "all_areas": True})
+    client = await hass_client_no_auth()
+    action = asyncio.create_task(
+        client.post(
+            ACTION,
+            json={"entity_id": home["lock"], "action": "unlock"},
+            headers=_h(pass_["token"]),
+        )
+    )
+    await started.wait()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    rotated = await ws({"type": "hearth_guests/passes/rotate", "pass_id": pass_["id"]})
+    release.set()
+    assert (await action).status == 200
+    activity = (await ws({"type": "hearth_guests/activity"}))["result"]["activity"]
+    assert [a["action"] for a in activity] == ["unlock"]
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=1))
+    await hass.async_block_till_done()
+    stored = hass_storage[DOMAIN]["data"]
+    assert [p["token"] for p in stored["passes"]] == [rotated["result"]["pass"]["token"]]
+    assert len(stored["activity"]) == 1
+
+
+async def _rotate(hass: HomeAssistant, ws: WsCall, entry_id: str, pass_id: str) -> None:
+    await ws({"type": "hearth_guests/passes/rotate", "pass_id": pass_id})
+
+
+async def _remote_off(hass: HomeAssistant, ws: WsCall, entry_id: str, pass_id: str) -> None:
+    await ws({"type": "hearth_guests/passes/update", "pass_id": pass_id, "remote": False})
+
+
+async def _reload_and_delete(
+    hass: HomeAssistant, ws: WsCall, entry_id: str, pass_id: str
+) -> None:
+    assert await hass.config_entries.async_reload(entry_id)
+    assert (await ws({"type": "hearth_guests/passes/delete", "pass_id": pass_id}))["success"]
+
+
+@pytest.mark.parametrize(
+    ("revoke", "status"), [(_rotate, 401), (_remote_off, 403), (_reload_and_delete, 401)]
+)
+async def test_a_held_back_request_does_not_outlive_its_pass(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+    revoke: Callable[..., Any],
+    status: int,
+) -> None:
+    """The pass is checked when the whole request is in, not when it started."""
+    unlocks = async_mock_service(hass, "lock", "unlock")
+    pass_ = await _create(
+        ws, scope={"capabilities": ["locks"], "all_areas": True}, remote=True
+    )
+    # A second one, so that being away from home isn't refused before the token is looked at.
+    await _create(ws, name="Alex", remote=True)
+    client = await hass_client_no_auth()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def body() -> AsyncIterator[bytes]:
+        raw = json.dumps({"entity_id": home["lock"], "action": "unlock"}).encode()
+        yield raw[:5]
+        started.set()
+        await release.wait()
+        yield raw[5:]
+
+    with patch(f"{VIEWS}.is_lan_address", return_value=False):
+        held = asyncio.create_task(
+            client.post(ACTION, data=body(), headers=_h(pass_["token"]))
+        )
+        await started.wait()
+        await asyncio.sleep(0.1)
+        await revoke(hass, ws, entry.entry_id, pass_["id"])
+        release.set()
+        assert (await held).status == status
+    assert unlocks == []
+
+
+async def test_a_request_that_never_finishes_is_dropped(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+) -> None:
+    """A body that doesn't arrive gets 408 instead of a connection for as long as it likes."""
+    pass_ = await _create(ws)
+    client = await hass_client_no_auth()
+    url = client.make_url(ACTION)
+    with patch(f"{VIEWS}.ACTION_BODY_TIMEOUT", 0.05):
+        reader, writer = await asyncio.open_connection(url.host, url.port)
+        writer.write(
+            f"POST {ACTION} HTTP/1.1\r\nHost: x\r\nX-Hearth-Guest: {pass_['token']}\r\n"
+            "Content-Length: 50\r\n\r\n{".encode()
+        )
+        async with asyncio.timeout(5):
+            assert b" 408 " in await reader.readline()
+        writer.close()
+
+
+async def test_odd_json_is_a_bad_value(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+    light_calls: list[ServiceCall],
+) -> None:
+    """Numbers too big for a float, NaN and endless nesting answer 400, never 500."""
+    pass_ = await _create(ws)
+    client = await hass_client_no_auth()
+    for value in ("1" + "0" * 400, "NaN", "1e999", "[" * (MAX_ACTION_BODY - 100)):
+        body = (
+            f'{{"entity_id": "{home["light"]}", "action": "set_brightness", "value": {value}}}'
+        )
+        resp = await client.post(ACTION, data=body, headers=_h(pass_["token"]))
+        assert (resp.status, await resp.json()) == (400, {"error": "bad_value"}), value[:9]
+    assert light_calls == []
+
+
 async def test_paused_expired_and_rotated(
     hass: HomeAssistant,
     entry: MockConfigEntry,
@@ -299,6 +542,37 @@ async def test_lan_only_and_cloud(
         assert resp.status == 200
 
 
+async def test_public_ipv6_on_the_home_network(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """A phone on the home Wi-Fi with a public IPv6 address is on the LAN; others aren't."""
+    adapters = [
+        {
+            "name": "eth0",
+            "enabled": True,
+            "ipv4": [],
+            "ipv6": [
+                {"address": "2000:0:0:a::5", "flowinfo": 0, "scope_id": 0, "network_prefix": 64}
+            ],
+        }
+    ]
+
+    async def is_lan(remote: str, **headers: str) -> bool:
+        request = SimpleNamespace(remote=remote, headers=headers)
+        return await request_is_lan(hass, request)
+
+    with patch(f"{VIEWS}.network.async_get_adapters", return_value=adapters):
+        assert await is_lan("2000:0:0:a::99")
+        assert not await is_lan("2000:0:0:b::99")
+        # What a proxy says about an address is judged as before.
+        assert not await is_lan("2000:0:0:a::99", **{"X-Forwarded-For": "2000:0:0:a::99"})
+        assert await is_lan("192.168.1.20", **{"X-Forwarded-For": "192.168.1.20"})
+        with patch(f"{VIEWS}.is_cloud_connection", return_value=True):
+            assert not await is_lan("2000:0:0:a::99")
+    with patch(f"{VIEWS}.network.async_get_adapters", side_effect=RuntimeError):
+        assert not await is_lan("2000:0:0:a::99")  # fails closed
+
+
 async def test_remote_passes(
     hass: HomeAssistant,
     entry: MockConfigEntry,
@@ -352,7 +626,7 @@ async def test_bad_token_rate_limit(
     ws: WsCall,
     hass_client_no_auth: Any,
 ) -> None:
-    """Ten bad tokens block the IP with 429, even for a valid token."""
+    """Ten bad tokens block more of them from that IP; a valid pass keeps working."""
     pass_ = await _create(ws)
     client = await hass_client_no_auth()
     resp = await client.get(SESSION)
@@ -361,9 +635,28 @@ async def test_bad_token_rate_limit(
     for _ in range(9):
         resp = await client.get(SESSION, headers=_h("not-a-real-token"))
         assert resp.status == 401
-    resp = await client.get(SESSION, headers=_h(pass_["token"]))
+    resp = await client.get(SESSION, headers=_h("not-a-real-token"))
     assert resp.status == 429
     assert await resp.json() == {"error": "rate_limited"}
+    assert (await client.get(SESSION, headers=_h(pass_["token"]))).status == 200
+
+
+async def test_header_bytes_that_are_not_text(
+    hass: HomeAssistant, entry: MockConfigEntry, hass_client_no_auth: Any
+) -> None:
+    """They are a bad token like any other: 401, then 429."""
+    client = await hass_client_no_auth()
+    url = client.make_url(SESSION)
+    statuses = []
+    for _ in range(RATE_LIMIT_FAILURES + 1):
+        reader, writer = await asyncio.open_connection(url.host, url.port)
+        writer.write(
+            f"GET {SESSION} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n".encode()
+            + b"X-Hearth-Guest: \xff\xfe\r\n\r\n"
+        )
+        statuses.append(int((await reader.read()).split(b" ")[1]))
+        writer.close()
+    assert statuses == [401] * RATE_LIMIT_FAILURES + [429]
 
 
 async def test_not_loaded(
@@ -442,6 +735,175 @@ async def test_events_stream(
             break
         await asyncio.sleep(0.01)
     assert hub.stream_count(pass_["id"]) == 0
+
+
+async def _states(resp: Any, count: int) -> list[str]:
+    """The entities of the next `count` state events."""
+    out = []
+    for _ in range(count):
+        event, data = await read_event(resp)
+        assert event == "state", (event, data)
+        out.append(data["entity_id"])
+    return out
+
+
+async def test_events_follow_entities_moved_in_home_assistant(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """An open page stops hearing of a device moved out of its rooms, and hears of new ones."""
+    pass_ = await _create(
+        ws, scope={"capabilities": ["lights", "locks"], "areas": [home["hall"]]}
+    )
+    client = await hass_client_no_auth()
+    resp = await client.get(EVENTS, headers=_h(pass_["token"]))
+    assert await _states(resp, 1) == [home["lock"]]
+
+    dr.async_get(hass).async_update_device(home["lock_device"], area_id=home["office"])
+    hass.states.async_set(home["lock"], "unlocked")  # Before the stream could even look.
+    assert (await read_event(resp))[0] == "session"
+    hass.states.async_set(home["lock"], "locked")
+    entities = er.async_get(hass)
+    entities.async_update_entity(home["light"], area_id=home["hall"])
+    assert (await read_event(resp))[0] == "session"
+    assert await _states(resp, 1) == [home["light"]]
+
+    # A room's new name is news too; a changed feature isn't.
+    entities.async_update_entity(home["light"], supported_features=1)
+    ar.async_get(hass).async_update(home["hall"], name="Entry")
+    assert (await read_event(resp))[0] == "session"
+    assert await _states(resp, 1) == [home["light"]]
+    with pytest.raises(TimeoutError):
+        await read_event(resp, timeout=0.2)
+
+
+async def test_events_leave_out_groups_whose_members_are_unknown(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """An unavailable group lists no members: it counts once it does, and only if they fit."""
+    entities = er.async_get(hass)
+    inside, outside = (
+        entities.async_get_or_create("light", "group", name, suggested_object_id=name).entity_id
+        for name in ("inside", "outside")
+    )
+    for group in (inside, outside):
+        entities.async_update_entity(group, area_id=home["living"])
+        hass.states.async_set(group, "unavailable")
+    pass_ = await _create(
+        ws, scope={"capabilities": ["lights"], "areas": [home["living"]]}
+    )
+    client = await hass_client_no_auth()
+    resp = await client.get(EVENTS, headers=_h(pass_["token"]))
+    assert await _states(resp, 1) == [home["light"]]
+
+    hass.states.async_set(outside, "on", {"entity_id": [home["office_light"]]})
+    assert await _states(resp, 1) == [home["light"]]  # Looked at again: nothing new.
+    hass.states.async_set(inside, "on", {"entity_id": [home["light"]]})
+    assert (await read_event(resp))[0] == "session"
+    assert await _states(resp, 2) == [inside, home["light"]]
+    # Its members change while the page is open.
+    hass.states.async_set(inside, "off", {"entity_id": [home["office_light"]]})
+    assert (await read_event(resp))[0] == "session"
+    assert await _states(resp, 1) == [home["light"]]
+    hass.states.async_set(inside, "on", {"entity_id": [home["office_light"]]})
+    with pytest.raises(TimeoutError):
+        await read_event(resp, timeout=0.2)
+
+
+async def test_events_streams_end_when_nobody_reads_them(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """A client that stops reading is cut off, instead of keeping a listener for good."""
+    pass_ = await _create(ws)
+    client = await hass_client_no_auth()
+    url = client.make_url(EVENTS)
+    hub = hass.data[DOMAIN]
+    with patch(f"{VIEWS}.SSE_WRITE_TIMEOUT", 0.2):
+        reader, writer = await asyncio.open_connection(url.host, url.port, limit=1024)
+        writer.write(
+            f"GET {EVENTS} HTTP/1.1\r\nHost: x\r\nX-Hearth-Guest: {pass_['token']}\r\n\r\n".encode()
+        )
+        await reader.readline()
+        async with asyncio.timeout(20):
+            brightness = 0
+            while hub.stream_count(pass_["id"]):
+                brightness += 1
+                hass.states.async_set(
+                    home["light"],
+                    "on",
+                    {"friendly_name": "N" * 9000, "brightness": brightness % 255 + 1},
+                )
+                await asyncio.sleep(0)
+        writer.close()
+
+
+async def test_events_streams_are_capped_and_follow_the_options(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """Past the cap the oldest stream makes room; a changed option closes them all."""
+    pass_ = await _create(ws, scope={"capabilities": ["locks"], "all_areas": True})
+    client = await hass_client_no_auth()
+    headers = _h(pass_["token"])
+    hub = hass.data[DOMAIN]
+    streams = []
+    for _ in range(MAX_STREAMS_PER_PASS + 1):
+        resp = await client.get(EVENTS, headers=headers)
+        assert (await read_event(resp))[0] == "state"
+        streams.append(resp)
+    assert hub.stream_count(pass_["id"]) == MAX_STREAMS_PER_PASS
+    with pytest.raises(EOFError):
+        await read_event(streams[0])
+
+    hass.states.async_set(home["lock"], "unlocked")
+    for resp in streams[1:]:
+        assert (await read_event(resp))[1]["state"] == "unlocked"
+
+    hass.config_entries.async_update_entry(entry, options={"lan_only": False})
+    await hass.async_block_till_done()
+    for resp in streams[1:]:
+        with pytest.raises(EOFError):
+            await read_event(resp)
+    assert hub.stream_count(pass_["id"]) == 0
+
+
+async def test_actions_past_the_burst_are_refused(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+    light_calls: list[ServiceCall],
+) -> None:
+    """A script on one pass is slowed down; another pass and the session still work."""
+    pass_ = await _create(ws)
+    other = await _create(ws, name="Alex")
+    client = await hass_client_no_auth()
+    body = {"entity_id": home["light"], "action": "turn_on"}
+    with patch.object(hass.data[DOMAIN].action_limiter, "_rate", 0):
+        for _ in range(ACTION_BURST):
+            resp = await client.post(ACTION, json=body, headers=_h(pass_["token"]))
+            assert resp.status == 200
+        resp = await client.post(ACTION, json=body, headers=_h(pass_["token"]))
+        assert (resp.status, await resp.json()) == (429, {"error": "too_fast"})
+        assert len(light_calls) == ACTION_BURST
+        assert (await client.get(SESSION, headers=_h(pass_["token"]))).status == 200
+        resp = await client.post(ACTION, json=body, headers=_h(other["token"]))
+        assert resp.status == 200
 
 
 async def test_events_stream_ends_on_expiry_and_delete(

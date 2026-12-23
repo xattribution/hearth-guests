@@ -19,7 +19,14 @@ The contract between the integration, the Foyer app and the web panel is in
   is checked against the pass's scope (areas, devices, entities, capabilities) and turned into
   one whitelisted service call, with its value validated and clamped. The scope is resolved
   again on every request. Alarm panels, cameras, scripts, automations, buttons and raw sensor
-  data are never reachable.
+  data are never reachable. Scenes and groups are followed to their last member, groups inside
+  groups included, and work only when the pass covers every member. A group whose members Home
+  Assistant doesn't know at the moment is left out until it does. A scene that doesn't list what it
+  changes has to be picked by name. Open panels follow changes to the pass, and to the home's areas,
+  devices, entities and groups, right away.
+- **Honest record.** Every action that ran is recorded, even when the guest closed the page before
+  the answer. An action that Home Assistant refused or failed isn't recorded, and the guest is told.
+  One still running after 10 seconds counts as done.
 - **Tokens.** Each pass has a random 256-bit token (`secrets.token_urlsafe(32)`). Lookups
   compare every pass with `hmac.compare_digest`, and tokens are never logged. Rotating a pass
   invalidates the old QR code at once.
@@ -27,15 +34,23 @@ The contract between the integration, the Foyer app and the web panel is in
   the fragment to the server, so the token stays out of server and proxy logs. The panel moves
   it to local storage and strips it from the address bar. API calls send it in an
   `X-Hearth-Guest` header, never in `Authorization`.
-- **Rate limit.** Ten bad tokens from one IP within ten minutes block that IP for fifteen
-  minutes.
-- **Expiry.** Every request re-checks expiry and pause. A timer also closes open live-update
-  streams the moment a pass expires and fires `hearth_guests_pass_expired`. Expired passes stay
-  listed for 30 days so you can renew them, then they are deleted.
+- **Rate limits.** After ten bad tokens from one IP within ten minutes, more of them from that IP
+  are refused for fifteen minutes. Valid passes keep working, also from the same address. A pass
+  can keep 64 live connections open (one more closes the oldest), and one whose page hasn't read for
+  10 seconds is closed. After 30 quick actions a pass is limited to 3 a second, and faster ones are
+  refused for a few seconds.
+- **Expiry.** Every request re-checks the pass once all of it has arrived, so a request held open
+  doesn't outlive a rotated, paused or deleted pass, and one that takes more than 10 seconds to
+  arrive is refused. A timer also closes open live-update streams the moment a pass expires and
+  fires `hearth_guests_pass_expired`. Expired passes stay listed for 30 days so you can renew them,
+  then they are deleted. An end date is at most ten years away; a pass for longer has none.
 - **LAN only** (default). Guest endpoints, the panel and the APK download only answer private,
-  link-local and loopback addresses. Requests that arrive through Home Assistant Cloud (Nabu
-  Casa remote UI) are refused even though they come from a local socket. You can switch this
-  off under the integration's options, but you shouldn't.
+  link-local and loopback addresses, and phones on your home's own public IPv6 network. That
+  network is read from Home Assistant's own network adapters (their /64 prefixes) when it starts,
+  so restart Home Assistant if your internet provider changes the prefix. The IPv6 rule only
+  counts for direct connections, not ones that came through a proxy. Requests that arrive through
+  Home Assistant Cloud (Nabu Casa remote UI) are refused even though they come from a local socket.
+  You can switch LAN only off under the integration's options, but you shouldn't.
 - **Away from home, per pass.** A pass marked "works away from home" (`remote`) also works
   through your external URL (Nabu Casa first), for a sitter who arrives before joining your
   Wi-Fi. Every other pass stays LAN only. While no usable remote pass exists, off-LAN requests
@@ -93,8 +108,9 @@ the time left, and tiles grouped by room:
 - blinds have open, stop and close; media players have play/pause, skip and volume;
 - scenes have a Run button.
 
-It updates live and falls back to polling if streaming isn't possible. When the pass ends it
-says so: "Your access has ended — ask your host for a new code."
+It updates live and falls back to polling if streaming isn't possible. Opening a new guest link in
+the same tab switches to that pass. When the pass ends it says so: "Your access has ended — ask your
+host for a new code."
 
 The QR link uses the base URL Foyer sends when it asks for the pass, or else Home
 Assistant's internal URL. If the link points somewhere the guest's phone can't reach, set the
@@ -103,8 +119,8 @@ local network URL under **Settings → System → Network** in Home Assistant.
 ### Sharing the Android app
 
 Foyer can upload its own APK to the integration from its guest settings (an admin-only,
-chunked upload; see `API.md`). Android guests then see **Get the Android app** and **Open in Foyer** buttons in the web panel. The APK
-is stored under `/config/.storage/hearth_guests/` and served only on the LAN.
+chunked upload; see `API.md`). Android guests then see **Get the Android app** and **Open in Foyer** buttons in the web panel;
+**Open in Foyer** hands the pass to the Foyer app and no other. The APK is stored under `/config/.storage/hearth_guests/` and served only on the LAN.
 
 ### Foyer for the web (`/foyer/`)
 
@@ -167,6 +183,21 @@ automation:
 `guests` attribute lists `{name, expires_at}` for each one, so you can do things like
 `{{ state_attr('sensor.hearth_guests_active', 'guests') | map(attribute='name') | join(', ') }}`.
 
+### Guest names in the history
+
+The `guests` attribute is never written to Home Assistant's database; only the count is. The bus
+events above are recorded, guest names included. To keep them out too, exclude them; automations
+still receive them:
+
+```yaml
+recorder:
+  exclude:
+    event_types:
+      - hearth_guests_pass_created
+      - hearth_guests_pass_expired
+      - hearth_guests_action
+```
+
 ## Limitations
 
 - **LAN only by default.** Guests have to be on your home network unless you mark a pass as
@@ -181,8 +212,8 @@ automation:
 
 ```
 custom_components/hearth_guests/
-  passes.py, scope.py, ratelimit.py, netcheck.py, apk.py   pure Python core, no HA imports
-  hub.py        runtime: storage, expiry timer, streams, activity
+  passes.py, scope.py, ratelimit.py, netcheck.py, streams.py, apk.py   pure Python core, no HA imports
+  hub.py        runtime: storage, expiry timer, activity
   views.py      guest HTTP API, landing page, APK sharing
   webapp.py, webapp_files.py   Foyer for the web at /foyer/ (file table is pure)
   websocket.py  owner API (admin websocket commands)

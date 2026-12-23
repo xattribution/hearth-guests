@@ -1,7 +1,7 @@
-"""Per-IP limiter for bad guest tokens.
+"""Rate limits: bad guest tokens per IP, and guest actions per pass.
 
-Pure Python, no Home Assistant imports. Ten failures within ten minutes block the address
-for fifteen minutes (API.md, "Guest API"). The clock is injectable for tests.
+Pure Python, no Home Assistant imports. Ten bad tokens within ten minutes block the address
+for fifteen minutes (API.md, "Guest API"). The clocks are injectable for tests.
 """
 
 from __future__ import annotations
@@ -10,7 +10,13 @@ from collections import deque
 from collections.abc import Callable
 import time
 
-from .const import RATE_LIMIT_BLOCK, RATE_LIMIT_FAILURES, RATE_LIMIT_WINDOW
+from .const import (
+    ACTION_BURST,
+    ACTION_RATE,
+    RATE_LIMIT_BLOCK,
+    RATE_LIMIT_FAILURES,
+    RATE_LIMIT_WINDOW,
+)
 
 # Upper bound on tracked addresses, so a flood of spoofed sources cannot grow memory.
 MAX_TRACKED = 4096
@@ -70,3 +76,33 @@ class BadTokenLimiter:
             # Forget the key whose latest failure is oldest.
             oldest = min(self._failures, key=lambda k: self._failures[k][-1])
             del self._failures[oldest]
+
+
+class ActionLimiter:
+    """A token bucket per pass, far above what people tap and far below what a script sends."""
+
+    def __init__(
+        self,
+        *,
+        burst: int = ACTION_BURST,
+        rate: float = ACTION_RATE,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Initialize the limiter."""
+        self._burst = burst
+        self._rate = rate
+        self._clock = clock
+        self._buckets: dict[str, tuple[float, float]] = {}  # pass id -> (tokens, at)
+
+    def allow(self, pass_id: str) -> bool:
+        """Take one action from the pass's allowance; False when it is used up."""
+        now = self._clock()
+        tokens, at = self._buckets.get(pass_id, (float(self._burst), now))
+        tokens = min(float(self._burst), tokens + (now - at) * self._rate)
+        allowed = tokens >= 1
+        self._buckets[pass_id] = (tokens - 1 if allowed else tokens, now)
+        return allowed
+
+    def forget(self, pass_id: str) -> None:
+        """Drop a deleted pass."""
+        self._buckets.pop(pass_id, None)

@@ -20,6 +20,7 @@ from typing import Any
 
 from aiohttp import hdrs, web
 
+from homeassistant.components import network
 from homeassistant.components.http import KEY_HASS, KEY_HASS_USER, HomeAssistantView
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -29,10 +30,12 @@ from homeassistant.util import dt as dt_util
 
 from .apk import ApkError
 from .const import (
+    ACTION_BODY_TIMEOUT,
     APK_MAX_CHUNK,
     HEADER_GUEST_TOKEN,
     MAX_ACTION_BODY,
     SSE_PING_INTERVAL,
+    SSE_WRITE_TIMEOUT,
     URL_APP_APK,
     URL_APP_INFO,
     URL_GUEST_ACTION,
@@ -41,8 +44,8 @@ from .const import (
     URL_LANDING,
     URL_OWNER_APK,
 )
-from .hub import GuestHub, get_hub
-from .netcheck import is_lan_address
+from .hub import GuestHub, get_hub, members_changed
+from .netcheck import FORWARDING_HEADERS, home_networks, is_lan_address
 from .passes import STATUS_EXPIRED, STATUS_PAUSED, Pass
 from .scope import ActionError
 from .webapp import FoyerAppView, FoyerRedirectView
@@ -90,22 +93,29 @@ def async_register_views(hass: HomeAssistant) -> None:
         hass.http.register_view(view)
 
 
-def request_is_lan(hass: HomeAssistant, request: web.Request) -> bool:
+async def request_is_lan(hass: HomeAssistant, request: web.Request) -> bool:
     """True when the request comes from the local network and not via Nabu Casa cloud.
 
     `request.remote` is already rewritten by HA's forwarded middleware for trusted
-    proxies. Cloud (remote UI) requests reach HA from a local address, so they are
-    recognised through HA's own cloud check; if that check is unavailable or fails while
-    the cloud integration is loaded, the request is refused.
+    proxies. A public IPv6 address counts as local when it is on one of Home Assistant's own
+    networks, but only for a direct connection: a proxy's word is not enough for that. Cloud
+    (remote UI) requests reach HA from a local address, so they are recognised through HA's
+    own cloud check; if that check is unavailable or fails while the cloud integration is
+    loaded, the request is refused.
     """
-    if not is_lan_address(request.remote):
-        return False
     try:
+        if not is_lan_address(request.remote) and (
+            any(header in request.headers for header in FORWARDING_HEADERS)
+            or not is_lan_address(
+                request.remote, home_networks(await network.async_get_adapters(hass))
+            )
+        ):
+            return False
         if is_cloud_connection is None:
             return "cloud" not in hass.config.components
         return not is_cloud_connection(hass)
     except Exception:  # noqa: BLE001 - fail closed on any surprise
-        _LOGGER.debug("Cloud connection check failed; refusing guest request")
+        _LOGGER.debug("Network check failed; refusing guest request", exc_info=True)
         return False
 
 
@@ -118,30 +128,35 @@ class _GuestView(HomeAssistantView):
 
     requires_auth = False
 
-    def _hub(self, request: web.Request) -> tuple[HomeAssistant, GuestHub | None]:
-        hass = request.app[KEY_HASS]
-        return hass, get_hub(hass)
-
-    def _authenticate(self, request: web.Request) -> tuple[GuestHub, Pass] | web.Response:
+    async def _authenticate(
+        self, request: web.Request
+    ) -> tuple[GuestHub, Pass] | web.Response:
         """Return (hub, pass) for a usable pass, or the error response to send.
 
         Off the LAN (with lan_only on) only passes marked `remote` work. When no such pass
         exists, off-LAN requests are refused before any token is looked at, exactly as if
         remote passes didn't exist.
+
+        Nothing is awaited after the network check, so a caller that goes on without waiting
+        acts on what is true now: call this last, once the whole request is in.
         """
-        hass, hub = self._hub(request)
+        hass = request.app[KEY_HASS]
+        on_lan = await request_is_lan(hass, request)
+        hub = get_hub(hass)
         if hub is None:
             return _error("not_loaded", HTTPStatus.SERVICE_UNAVAILABLE)
         now = dt_util.utcnow()
-        on_lan = not hub.lan_only or request_is_lan(hass, request)
+        on_lan = on_lan or not hub.lan_only
         if not on_lan and not hub.book.has_remote(now):
             return _error("lan_only", HTTPStatus.FORBIDDEN)
-        remote = request.remote or "unknown"
-        if hub.limiter.is_blocked(remote):
-            return _error("rate_limited", HTTPStatus.TOO_MANY_REQUESTS)
         token = request.headers.get(HEADER_GUEST_TOKEN, "").strip()
         pass_ = hub.book.find_by_token(token)
         if pass_ is None:
+            # Only bad tokens are held back. Many guests can share one address (Nabu Casa, a
+            # proxy), and a stranger's guesses must not shut out the ones with a pass.
+            remote = request.remote or "unknown"
+            if hub.limiter.is_blocked(remote):
+                return _error("rate_limited", HTTPStatus.TOO_MANY_REQUESTS)
             if hub.limiter.record_failure(remote):
                 _LOGGER.warning(
                     "Blocking %s for guest requests after repeated bad tokens", remote
@@ -179,7 +194,7 @@ class GuestLandingView(HomeAssistantView):
         # may be used away from home.
         if (
             hub.lan_only
-            and not request_is_lan(hass, request)
+            and not await request_is_lan(hass, request)
             and not hub.book.has_remote(dt_util.utcnow())
         ):
             return web.Response(
@@ -206,7 +221,7 @@ class GuestSessionView(_GuestView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Return the guest session."""
-        auth = self._authenticate(request)
+        auth = await self._authenticate(request)
         if isinstance(auth, web.Response):
             return auth
         hub, pass_ = auth
@@ -221,21 +236,29 @@ class GuestActionView(_GuestView):
 
     async def post(self, request: web.Request) -> web.Response:
         """Validate and run one guest action."""
-        auth = self._authenticate(request)
-        if isinstance(auth, web.Response):
-            return auth
-        hub, pass_ = auth
-
         if (request.content_length or 0) > MAX_ACTION_BODY:
             return _error("bad_value", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         body = bytearray()
-        async for chunk in request.content.iter_any():
-            body += chunk
-            if len(body) > MAX_ACTION_BODY:
-                return _error("bad_value", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        try:
+            async with asyncio.timeout(ACTION_BODY_TIMEOUT):
+                async for chunk in request.content.iter_any():
+                    body += chunk
+                    if len(body) > MAX_ACTION_BODY:
+                        return _error("bad_value", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except TimeoutError:
+            return _error("bad_value", HTTPStatus.REQUEST_TIMEOUT)
+
+        # The pass is checked with the body in hand: a guest who holds back the last bytes
+        # can't act on a pass that was rotated, paused or deleted meanwhile.
+        auth = await self._authenticate(request)
+        if isinstance(auth, web.Response):
+            return auth
+        hub, pass_ = auth
+        if not hub.action_limiter.allow(pass_.id):
+            return _error("too_fast", HTTPStatus.TOO_MANY_REQUESTS)
         try:
             data = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             return _error("bad_value", HTTPStatus.BAD_REQUEST)
         if not isinstance(data, dict) or "entity_id" not in data or "action" not in data:
             return _error("bad_value", HTTPStatus.BAD_REQUEST)
@@ -265,12 +288,14 @@ class GuestEventsView(_GuestView):
 
     async def get(self, request: web.Request) -> web.StreamResponse:
         """Stream state changes for the pass's entities until the pass ends."""
-        auth = self._authenticate(request)
+        auth = await self._authenticate(request)
         if isinstance(auth, web.Response):
             return auth
         hub, pass_ = auth
         hass = hub.hass
 
+        # Registered before anything is awaited, so a pass that ends meanwhile ends this too.
+        stream = hub.open_stream(pass_)
         response = web.StreamResponse(
             headers={
                 hdrs.CONTENT_TYPE: "text/event-stream",
@@ -278,9 +303,8 @@ class GuestEventsView(_GuestView):
                 "X-Accel-Buffering": "no",
             }
         )
-        await response.prepare(request)
-        stream = hub.open_stream(pass_)
         resolved: dict[str, str | None] = {}
+        layout: Any = None
         unsub: Any = None
 
         @callback
@@ -288,40 +312,56 @@ class GuestEventsView(_GuestView):
             entity_id = event.data["entity_id"]
             if event.data["new_state"] is None or entity_id not in resolved:
                 return
+            if members_changed(event.data):
+                return  # The hub asks for a rescope, which sends it if it still belongs.
             entity = hub.guest_entity(entity_id, resolved[entity_id])
             if entity is not None:
                 stream.push("state", entity)
 
-        async def resubscribe() -> None:
-            """(Re)resolve the scope, subscribe, and send every entity's state."""
-            nonlocal resolved, unsub
+        async def rescope() -> None:
+            """(Re)resolve the scope, subscribe, and send every entity's state.
+
+            A page that is already showing the pass is told first when its entities or rooms
+            changed.
+            """
+            nonlocal resolved, layout, unsub
             if unsub is not None:
                 unsub()
                 unsub = None
-            resolved = hub.resolve(pass_.scope)
+            snapshot = hub.snapshot()
+            resolved = hub.resolve(pass_.scope, snapshot)
             if resolved:
                 unsub = async_track_state_change_event(hass, list(resolved), on_state)
+            before = layout
+            layout = (resolved, {a: snapshot.area_names.get(a or "") for a in resolved.values()})
+            if before is not None and before != layout:
+                await _send(response, "session", {"pass": pass_.guest_info()})
             for entity in hub.guest_entities(resolved):
                 await _send(response, "state", entity)
 
         try:
-            await resubscribe()
+            await response.prepare(request)
+            await rescope()
             while True:
                 try:
                     async with asyncio.timeout(SSE_PING_INTERVAL):
-                        item = await stream.queue.get()
+                        item = await stream.next()
                 except TimeoutError:
-                    await response.write(b": ping\n\n")
+                    await _write(response, b": ping\n\n")
                     continue
                 if item is None:
                     break
                 kind, data = item
                 if kind == "rescope":
-                    await resubscribe()
-                else:
+                    await rescope()
+                elif kind != "state" or data["entity_id"] in resolved:
                     await _send(response, kind, data)
         except ConnectionResetError:
             pass  # The guest went away.
+        except TimeoutError:
+            # The guest stopped reading. Finishing the response would wait for them again.
+            if request.transport is not None:
+                request.transport.abort()
         finally:
             if unsub is not None:
                 unsub()
@@ -329,8 +369,13 @@ class GuestEventsView(_GuestView):
         return response
 
 
+async def _write(response: web.StreamResponse, data: bytes) -> None:
+    async with asyncio.timeout(SSE_WRITE_TIMEOUT):
+        await response.write(data)
+
+
 async def _send(response: web.StreamResponse, event: str, data: Any) -> None:
-    await response.write(f"event: {event}\ndata: {json_dumps(data)}\n\n".encode())
+    await _write(response, f"event: {event}\ndata: {json_dumps(data)}\n\n".encode())
 
 
 class _AppView(HomeAssistantView):
@@ -338,12 +383,12 @@ class _AppView(HomeAssistantView):
 
     requires_auth = False
 
-    def _check(self, request: web.Request) -> GuestHub | web.Response:
+    async def _check(self, request: web.Request) -> GuestHub | web.Response:
         hass = request.app[KEY_HASS]
         hub = get_hub(hass)
         if hub is None:
             return _error("not_loaded", HTTPStatus.SERVICE_UNAVAILABLE)
-        if hub.lan_only and not request_is_lan(hass, request):
+        if hub.lan_only and not await request_is_lan(hass, request):
             return _error("lan_only", HTTPStatus.FORBIDDEN)
         if not hub.apk_meta:
             return _error("not_found", HTTPStatus.NOT_FOUND)
@@ -358,7 +403,7 @@ class AppInfoView(_AppView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Describe the shared APK."""
-        hub = self._check(request)
+        hub = await self._check(request)
         if isinstance(hub, web.Response):
             return hub
         meta = hub.apk_meta or {}
@@ -379,7 +424,7 @@ class AppApkView(_AppView):
 
     async def get(self, request: web.Request) -> web.StreamResponse:
         """Stream the shared APK."""
-        hub = self._check(request)
+        hub = await self._check(request)
         if isinstance(hub, web.Response):
             return hub
         if not await hub.hass.async_add_executor_job(hub.apk.apk_path.is_file):

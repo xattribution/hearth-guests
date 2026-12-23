@@ -42,8 +42,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: HearthGuestsConfigEntry)
     await hub.async_load()
     entry.runtime_data = hub
     hass.data[DOMAIN] = hub
+    entry.async_on_unload(entry.add_update_listener(_async_options_changed))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+async def _async_options_changed(
+    hass: HomeAssistant, entry: HearthGuestsConfigEntry
+) -> None:
+    """Apply a changed LAN-only option to pages that are already open."""
+    entry.runtime_data.close_all_streams()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: HearthGuestsConfigEntry) -> bool:

@@ -8,6 +8,7 @@ import itertools
 
 import pytest
 
+from hearth_guests.const import MAX_PASS_LIFE
 from hearth_guests.passes import (
     STATUS_ACTIVE,
     STATUS_EXPIRED,
@@ -286,3 +287,42 @@ def test_remote_flag() -> None:
     loaded = PassBook.from_storage(book.to_storage())
     assert loaded.passes[home.id].remote is True
     assert PassBook.from_storage([{**home.to_storage(), "remote": None}]).passes[home.id].remote is False
+
+
+def test_a_pass_lasts_at_most_ten_years() -> None:
+    """Years like 9999 are refused, by date, minutes or extending; nothing changes then."""
+    book = _book()
+    far = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+    for when in ({"expires_at": far}, {"duration_minutes": 10**12}, {"duration_minutes": 10**30}):
+        with pytest.raises(PassError, match="ten years"):
+            book.create(name="Far", scope=SCOPE, now=NOW, **when)
+    assert not book.passes
+    pass_ = book.create(name="Sam", scope=SCOPE, now=NOW, expires_at=NOW + MAX_PASS_LIFE)
+    for change in (
+        lambda: book.update(pass_.id, now=NOW, name="Other", expires_at=far),
+        lambda: book.extend(pass_.id, 1, now=NOW),
+        lambda: book.extend(pass_.id, 10**30, now=NOW),
+    ):
+        with pytest.raises(PassError, match="ten years"):
+            change()
+    assert (pass_.name, pass_.expires_at) == ("Sam", NOW + MAX_PASS_LIFE)
+    for bad in ("9999-12-31T23:59:59-10:00", "0001-01-01T00:00:00+10:00"):
+        with pytest.raises(PassError):
+            parse_datetime(bad)
+
+
+def test_a_stored_far_date_harms_nothing() -> None:
+    """Passes made before the limit keep working, and don't take the others down."""
+    book = _book()
+    stored = book.create(name="Far", scope=SCOPE, now=NOW).to_storage()
+    loaded = PassBook.from_storage([{**stored, "expires_at": "9999-12-31T23:59:59+00:00"}])
+    assert loaded.due_expiries(NOW) == loaded.purge(NOW) == []
+    assert loaded.next_deadline(NOW) == datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+    assert loaded.find_by_token(stored["token"]) is not None
+
+
+def test_a_token_that_is_not_text_matches_nothing() -> None:
+    """Header bytes arrive as lone surrogates, which can't be encoded."""
+    book = _book()
+    book.create(name="Sam", scope=SCOPE, now=NOW)
+    assert book.find_by_token("\udcff\udcfe") is None

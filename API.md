@@ -58,14 +58,19 @@ Resolution:
    `entities` or reached through a device. The device class is the entity registry's (the
    user's override, else the integration's), else the state's `device_class` attribute.
    Feature `access_covers_need_locks`.
-6. Scenes and groups act on their members (the state's `entity_id` attribute), so each member
-   must pass the same checks as the pass itself: it is not in `exclude`, its domain is enabled
-   by a capability (so a scene that unlocks a door needs `locks`, and one that touches an alarm
-   panel never resolves), and a garage door, gate or door cover member needs `locks` (rule 5).
-   A scene or group reached by area or device expansion also needs every member inside the
-   granted areas or devices (hidden members count; `all_areas` reaches any). One listed in
-   `entities` may reach members anywhere. Checked at resolve time and again for each action.
-   Feature `scope_member_check`.
+6. Scenes and groups act on their members (the state's `entity_id` attribute), and Home
+   Assistant forwards a call through groups inside groups. So every entity reached that way, at
+   any depth, must pass the same checks as the pass itself: it exists, it is not in `exclude`,
+   its domain is enabled by a capability (so a scene that unlocks a door needs `locks`, and one
+   that touches an alarm panel never resolves), and a garage door, gate or door cover needs
+   `locks` (rule 5). A scene or group reached by area or device expansion also needs each of
+   them inside the granted areas or devices (hidden members count; `all_areas` reaches any).
+   One listed in `entities` may reach members anywhere. A scene that doesn't list its members
+   (many vendor scenes) can't be checked, so expansion, `all_areas` included, leaves it out;
+   list it in `entities` to grant it. A group made in Home Assistant that is unavailable lists no
+   members either, so it is left out until it is back. Checked at resolve time and again for each
+   action.
+   Features `scope_member_check` and `scope_nested_members`.
 
 | capability | domains | actions |
 |---|---|---|
@@ -108,7 +113,7 @@ blinds and shades but never garage doors or gates (rule 5).
   "scope": { },
   "entity_count": 12,
   "token": "<secret>",
-  "link": "http://192.168.1.10:8123/hearth-guest#t=<secret>",
+  "link": "http://homeassistant.local:8123/hearth-guest#t=<secret>",
   "remote": false,
   "remote_link": null
 }
@@ -131,7 +136,7 @@ All commands need an admin user (`websocket_api.require_admin`).
 
 | type | payload | result |
 |---|---|---|
-| `hearth_guests/info` | none | `{api_version, version, lan_only, guest_base_url, remote_base_url, features: ["remote_passes", "access_covers_need_locks", "scope_member_check", "web_app"], apk: {version_name, version_code, size, sha256, uploaded_at} \| null, presets: [{id, name, description, capabilities, all_areas}], active_count}` |
+| `hearth_guests/info` | none | `{api_version, version, lan_only, guest_base_url, remote_base_url, features: ["remote_passes", "access_covers_need_locks", "scope_member_check", "scope_nested_members", "web_app"], apk: {version_name, version_code, size, sha256, uploaded_at} \| null, presets: [{id, name, description, capabilities, all_areas}], active_count}` |
 | `hearth_guests/passes/list` | `{base_url?}` | `{passes: [Pass]}`, newest first |
 | `hearth_guests/passes/create` | `{name, scope, expires_at? (ISO or null), duration_minutes?, remote? (default false), base_url?}` | `{pass}` |
 | `hearth_guests/passes/update` | `{pass_id, name?, scope?, expires_at? (ISO or null = permanent), active?, remote?, base_url?}` | `{pass}`. Turning `remote` off closes the pass's open streams; they reconnect and the LAN check applies. |
@@ -144,7 +149,8 @@ All commands need an admin user (`websocket_api.require_admin`).
 Notes on these commands:
 
 - **`create`**: give at most one of `expires_at` or `duration_minutes`. If neither is given,
-  the pass is permanent. `expires_at` must be in the future; a time without an offset is UTC.
+  the pass is permanent. `expires_at` must be in the future and at most ten years away (so must
+  the end that `duration_minutes`, `update` or `extend` gives); a time without an offset is UTC.
   Names are 1–64 characters. Invalid input fails with error code `invalid_format`; an unknown
   `pass_id` with `not_found`.
 - **`extend`**: adds the minutes to `max(now, expires_at)`. If the result is in the past, the
@@ -156,16 +162,24 @@ Send the guest token in an `X-Hearth-Guest: <token>` header. Do not use `Authori
 HA's own auth never sees it. Without a valid token, the endpoint returns 401
 `{"error": "invalid_pass"}`. For an expired or paused pass, it returns 403
 `{"error": "expired" | "paused", "name": "…"}`. A request from off the LAN gets 403
-`{"error": "lan_only"}`. Ten bad tokens from one IP in ten minutes block that IP for fifteen
-minutes with 429 `{"error": "rate_limited"}`. If the integration is not loaded, guest endpoints
-return 503 `{"error": "not_loaded"}`.
+`{"error": "lan_only"}`. After ten bad tokens from one IP in ten minutes, more bad tokens from that
+IP get 429 `{"error": "rate_limited"}` for fifteen minutes; a valid token from the same IP keeps
+working, because many guests can share one address. If the integration is not loaded, guest
+endpoints return 503 `{"error": "not_loaded"}`.
+
+"On the LAN" means a private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local
+(`169.254/16`, `fe80::/10`) or loopback (`127/8`, `::1`) address, or a public IPv6 address inside a
+/64 (or longer) prefix of one of Home Assistant's own enabled network adapters. The IPv6 rule
+applies to direct connections only: a request with a forwarding header (`Forwarded`,
+`X-Forwarded-For`, `X-Real-IP`, `Via`) is judged by the first rule alone. Requests that arrive
+through Home Assistant Cloud are never on the LAN.
 
 | method & path | auth | description |
 |---|---|---|
 | `GET /hearth-guest` | none | The web guest panel (HTML). It reads the token from the URL fragment `#t=…` (never sent to the server), stores it in localStorage, and strips the fragment from the address bar. |
 | `GET /api/hearth_guests/guest/session` | token | `{api_version, pass: {name, expires_at, permanent}, server_time, home_name, areas: [{area_id, name}], entities: [GuestEntity]}` |
 | `GET /api/hearth_guests/guest/events` | token | Server-sent events (`text/event-stream`), described below |
-| `POST /api/hearth_guests/guest/action` | token | Body `{entity_id, action, value?}`. Returns `{ok: true}`. Returns 403 `{error: "not_allowed"}` when the action is outside the scope, and 400 `{error: "bad_value"}` for an invalid value or a malformed body (413 when the body is over 4 KiB). Returns 502 `{error: "failed"}` when Home Assistant rejects or fails the service call. |
+| `POST /api/hearth_guests/guest/action` | token | Body `{entity_id, action, value?}`. Returns `{ok: true}`. Returns 403 `{error: "not_allowed"}` when the action is outside the scope, and 400 `{error: "bad_value"}` for an invalid value or a malformed body (413 when the body is over 4 KiB, 408 when it hasn't arrived within 10 s). The pass is checked once the whole body is in. Returns 502 `{error: "failed"}` when Home Assistant rejects or fails the service call; a call still running after 10 s counts as done. Every action that ran is recorded and fires `hearth_guests_action`, also when the guest disconnected before the answer. Returns 429 `{error: "too_fast"}`, without running the action, past 30 actions at once or 3 a second for one pass; it clears within seconds, unlike `rate_limited`. |
 | `GET /api/hearth_guests/app.json` | none (LAN) | `{version_name, version_code, size, sha256}`, or 404 when no APK has been shared |
 | `GET /api/hearth_guests/app.apk` | none (LAN) | The Foyer APK the owner shared (`application/vnd.android.package-archive`, `Content-Disposition: attachment; filename="hearth.apk"`) |
 | `POST /api/hearth_guests/owner/apk` | HA bearer, admin | Chunked upload. Query `offset`, `total`, `version_code`, `version_name`; the body is raw bytes, at most 4 MiB per chunk. Returns `{received}`, and on the final chunk `{received, done: true, sha256}`. The final file must start with `PK` and be at most 200 MiB. Errors: 409 `{error: "bad_offset", received}` (resume from `received`), 400 `{error: "not_apk" \| "too_large" \| "bad_request"}`, 413 `{error: "chunk_too_large"}`, 403 `{error: "admin_required"}`. `offset=0` starts over. |
@@ -177,14 +191,19 @@ The stream sends these events:
 - `event: state`, `data: GuestEntity` for every in-scope entity right after connecting (so
   nothing is missed between `/session` and the stream), then whenever one changes.
 - `event: session`, `data: {pass: {name, expires_at, permanent}}` when the owner renames or
-  extends the pass. A scope change sends `session` and then a `state` for every entity; the
-  client should simply re-fetch `/session`.
+  extends the pass, and when the pass's entities or rooms changed: the owner edited its scope, a
+  device moved to another area, was added, removed or hidden, an area was renamed, or a group got
+  other members. The client should simply re-fetch `/session`. A `state` for every entity follows
+  each time the scope is resolved again.
 - `event: ended`, `data: {reason: "expired" | "paused" | "deleted"}`, after which the stream
   closes.
-- `: ping` comment lines every 25 s.
+- `: ping` comment lines every 25 s. A client that has received nothing for about 60 s should
+  treat the stream as dead, re-fetch `/session` and reconnect.
 
 Rotating the token closes the stream without an `ended` event; reconnecting with the old token
-gets 401.
+gets 401. The stream also closes without `ended` when the owner changes the integration's
+options (reconnect: the current rules decide), when the client hasn't read anything for 10 s while
+there is something to send, and when the pass has more than 64 streams open (its oldest one closes).
 
 ### GuestEntity
 
@@ -244,7 +263,11 @@ own names). Without a build, every `/foyer/` path answers 503.
 - The QR encodes the landing URL: `http://<lan-host>:8123/hearth-guest#t=<token>`. Scanned
   with a phone camera, it opens the web panel, which works on any phone (iPhone included).
   The panel also offers "Get the Android app" (when an APK is shared) and "Open in Foyer".
-- "Open in Foyer" is `hearth://guest?b=<urlencoded base url>&t=<token>`.
+- "Open in Foyer" is an Android intent link that names the app, because any app can claim the
+  `hearth` scheme and would receive the token:
+  `intent://guest?b=<urlencoded base url>&t=<token>#Intent;scheme=hearth;package=com.xattribution.hearth;S.browser_fallback_url=<urlencoded base url + /api/hearth_guests/app.apk>;end`.
+  The app receives it as `hearth://guest?b=<urlencoded base url>&t=<token>`. Without the app, the
+  browser downloads it instead; that address carries no token.
 - The Foyer app's guest scanner accepts either form. From the landing URL, the base URL is
   scheme + host + port.
 
@@ -258,6 +281,7 @@ integration supports without bumping `API_VERSION`:
 | `remote_passes` | passes accept `remote`; `remote_link` and `remote_base_url` are reported |
 | `access_covers_need_locks` | scope rule 5: garage door, gate and door covers resolve only with `locks`. Older integrations without it let `covers` reach them |
 | `scope_member_check` | scope rule 6: scenes and groups resolve only when every member is within the pass. Older integrations without it let a scene or group act on anything |
+| `scope_nested_members` | scope rule 6 follows groups inside groups, refuses unknown members, and leaves scenes that don't list their members out of area, device and `all_areas` expansion. Older integrations without it check one level only |
 | `web_app` | the integration serves Foyer for the web at `/foyer/` (see "Foyer for the web: static files") |
 
 ## Bus events (for automations)
@@ -268,5 +292,10 @@ integration supports without bumping `API_VERSION`:
 | `hearth_guests_pass_expired` | `{pass_id, name}` |
 | `hearth_guests_action` | `{pass_id, name, entity_id, action, value}` |
 
+Home Assistant's recorder stores bus events, `name` included, for as long as it keeps history.
+To keep guest names out of the database, list the three events under `recorder:` →
+`exclude:` → `event_types:`; automations still receive them.
+
 The integration also creates the entity `sensor.hearth_guests_active`. Its state is the number
-of active passes, and its `guests` attribute lists their names and expiry times.
+of active passes, and its `guests` attribute lists their names and expiry times. The attribute
+is live only: the recorder never stores it.

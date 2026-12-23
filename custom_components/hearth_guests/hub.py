@@ -8,15 +8,23 @@ and the open guest event streams. HTTP views and websocket commands look it up t
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
+from collections import deque
+from collections.abc import Mapping
 from datetime import datetime
 import logging
 from typing import Any
 
-import voluptuous as vol
-
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, Context, HassJob, HomeAssistant, callback
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Context,
+    Event,
+    HassJob,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
@@ -43,7 +51,6 @@ from .const import (
     LAST_SEEN_SAVE_DELAY,
     PRESETS,
     SIGNAL_PASSES_CHANGED,
-    SSE_QUEUE_SIZE,
     STORAGE_DIR,
     STORAGE_KEY,
     STORAGE_VERSION,
@@ -51,7 +58,7 @@ from .const import (
     VERSION,
 )
 from .passes import STATUS_ACTIVE, STATUS_PAUSED, UNSET, Pass, PassBook, format_datetime
-from .ratelimit import BadTokenLimiter
+from .ratelimit import ActionLimiter, BadTokenLimiter
 from .scope import (
     ActionError,
     EntityRecord,
@@ -61,6 +68,7 @@ from .scope import (
     resolve_scope,
     translate_action,
 )
+from .streams import GuestStream, GuestStreams
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,38 +77,46 @@ SERVICE_CALL_TIMEOUT = 10
 # last_seen is only persisted when it moved by more than this (avoids a write per request).
 LAST_SEEN_RESOLUTION = 60
 
+# Registry changes that can move an entity in or out of a pass. Others happen all the time (a
+# media player's features change with what it plays).
+SCOPE_FIELDS = frozenset(
+    {
+        "area_id",
+        "device_class",
+        "device_id",
+        "disabled_by",
+        "entity_category",
+        "entity_id",
+        "hidden_by",
+        "original_device_class",
+    }
+)
+
 END_EXPIRED = "expired"
 END_PAUSED = "paused"
 END_DELETED = "deleted"
 
 
-class GuestStream:
-    """One open guest event stream. The events view drains `queue`.
+def _members(state: State | None) -> tuple[str, ...]:
+    """What a scene or group acts on: its `entity_id` attribute (scope rule 6)."""
+    value = state.attributes.get("entity_id") if state else None
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list | tuple):
+        return tuple(str(v) for v in value if isinstance(v, str))
+    return ()
 
-    Items are (kind, data): ("state", GuestEntity), ("session", {...}), ("rescope", None),
-    ("ended", reason). None closes the stream.
-    """
 
-    def __init__(self, pass_id: str) -> None:
-        """Initialize."""
-        self.pass_id = pass_id
-        self.queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue(SSE_QUEUE_SIZE)
+@callback
+def members_changed(data: Mapping[str, Any]) -> bool:
+    """True for a state change that gives a group other members (it came back, or was edited)."""
+    return _members(data["old_state"]) != _members(data["new_state"])
 
-    @callback
-    def push(self, kind: str, data: Any = None) -> None:
-        """Queue an event. A client too slow to keep up is disconnected."""
-        try:
-            self.queue.put_nowait((kind, data))
-        except asyncio.QueueFull:
-            self.close()
 
-    @callback
-    def close(self) -> None:
-        """Close the stream once queued events are sent (immediately if the queue is full)."""
-        if self.queue.full():
-            while not self.queue.empty():
-                self.queue.get_nowait()
-        self.queue.put_nowait(None)
+@callback
+def _moves_entities(data: Mapping[str, Any]) -> bool:
+    """True for a registry change that can alter what a pass reaches."""
+    return "changes" not in data or not SCOPE_FIELDS.isdisjoint(data["changes"])
 
 
 class GuestHub:
@@ -116,11 +132,13 @@ class GuestHub:
         self.book = PassBook()
         self.activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX)
         self.limiter = BadTokenLimiter()
+        self.action_limiter = ActionLimiter()
         self.apk = ApkStore(hass.config.path(".storage", STORAGE_DIR))
         self.apk_meta: dict[str, Any] | None = None
         self.apk_lock = asyncio.Lock()
-        self._streams: defaultdict[str, set[GuestStream]] = defaultdict(set)
+        self._streams = GuestStreams()
         self._unsub_timer: CALLBACK_TYPE | None = None
+        self._unsub_scope: list[CALLBACK_TYPE] = []
 
     # --- lifecycle -------------------------------------------------------------------
 
@@ -135,16 +153,25 @@ class GuestHub:
         if self._process_deadlines(dt_util.utcnow()):
             await self._async_save()
         self._schedule_next()
+        # Open pages follow the scope as it is now, not as it was when they connected.
+        self._unsub_scope = [
+            self.hass.bus.async_listen(event, self._rescope_streams, event_filter)
+            for event, event_filter in (
+                (er.EVENT_ENTITY_REGISTRY_UPDATED, _moves_entities),
+                (dr.EVENT_DEVICE_REGISTRY_UPDATED, _moves_entities),
+                (ar.EVENT_AREA_REGISTRY_UPDATED, _moves_entities),
+                (EVENT_STATE_CHANGED, members_changed),
+            )
+        ]
 
     async def async_unload(self) -> None:
-        """Stop the timer, close all streams and flush storage."""
+        """Stop the timer and listeners, close all streams and flush storage."""
+        while self._unsub_scope:
+            self._unsub_scope.pop()()
         if self._unsub_timer:
             self._unsub_timer()
             self._unsub_timer = None
-        for streams in self._streams.values():
-            for stream in list(streams):
-                stream.close()
-        self._streams.clear()
+        self._streams.close_all()
         await self._async_save()
 
     def _data(self) -> dict[str, Any]:
@@ -155,7 +182,9 @@ class GuestHub:
 
     @callback
     def _schedule_save(self, delay: float = LAST_SEEN_SAVE_DELAY) -> None:
-        self.store.async_delay_save(self._data, delay)
+        # An unloaded hub's passes are old: never written over the current one's.
+        if get_hub(self.hass) is self:
+            self.store.async_delay_save(self._data, delay)
 
     # --- options / info --------------------------------------------------------------
 
@@ -214,16 +243,6 @@ class GuestHub:
             value = state.attributes.get("device_class") if state else None
             return str(value) if value else None
 
-        def members(entity_id: str) -> tuple[str, ...]:
-            # Scenes and groups list what they act on in `entity_id` (scope rule 6).
-            state = self.hass.states.get(entity_id)
-            value = state.attributes.get("entity_id") if state else None
-            if isinstance(value, str):
-                return (value,)
-            if isinstance(value, list | tuple):
-                return tuple(str(v) for v in value if isinstance(v, str))
-            return ()
-
         for entry in er.async_get(self.hass).entities.values():
             device_class = entry.device_class or entry.original_device_class
             records[entry.entity_id] = EntityRecord(
@@ -238,20 +257,23 @@ class GuestHub:
                 device_class=(
                     str(device_class) if device_class else state_class(entry.entity_id)
                 ),
-                members=members(entry.entity_id),
+                members=_members(self.hass.states.get(entry.entity_id)),
+                is_group=entry.platform == "group",
             )
         for entity_id in self.hass.states.async_entity_ids():
             if entity_id not in records:
                 records[entity_id] = EntityRecord(
                     entity_id=entity_id,
                     device_class=state_class(entity_id),
-                    members=members(entity_id),
+                    members=_members(self.hass.states.get(entity_id)),
                 )
+        devices = dr.async_get(self.hass)
         return RegistrySnapshot(
             entities=records,
             device_areas={
                 device.id: device.area_id
-                for device in dr.async_get(self.hass).devices.values()
+                for device_id in {r.device_id for r in records.values() if r.device_id}
+                if (device := devices.async_get(device_id)) is not None
             },
             area_names={
                 area.id: area.name for area in ar.async_get(self.hass).async_list_areas()
@@ -425,6 +447,7 @@ class GuestHub:
         """Delete a pass and end its streams."""
         pass_ = self.book.delete(pass_id)
         self._end_streams(pass_id, END_DELETED)
+        self.action_limiter.forget(pass_id)
         _LOGGER.info("Guest pass %s (%s) deleted", pass_.id, pass_.name)
         await self._async_changed()
 
@@ -451,6 +474,7 @@ class GuestHub:
         for pass_ in purged:
             _LOGGER.debug("Purged guest pass %s (%s)", pass_.id, pass_.name)
             self._close_streams(pass_.id)
+            self.action_limiter.forget(pass_.id)
         return bool(expired or purged)
 
     @callback
@@ -484,32 +508,35 @@ class GuestHub:
     @callback
     def open_stream(self, pass_: Pass) -> GuestStream:
         """Register a new event stream for a pass."""
-        stream = GuestStream(pass_.id)
-        self._streams[pass_.id].add(stream)
-        return stream
+        return self._streams.open(pass_.id)
 
     @callback
     def release_stream(self, stream: GuestStream) -> None:
         """Forget a stream once its response has finished."""
-        streams = self._streams.get(stream.pass_id)
-        if streams is not None:
-            streams.discard(stream)
-            if not streams:
-                del self._streams[stream.pass_id]
+        self._streams.release(stream)
+
+    @callback
+    def close_all_streams(self) -> None:
+        """Close every guest stream: pages reconnect, and the current rules decide again."""
+        self._streams.close_all()
 
     def stream_count(self, pass_id: str) -> int:
         """Open streams for a pass (used by tests and diagnostics)."""
-        return len(self._streams.get(pass_id, ()))
+        return len(self._streams.of(pass_id))
+
+    @callback
+    def _rescope_streams(self, _event: Event[Any]) -> None:
+        self._streams.rescope_all()
 
     @callback
     def _end_streams(self, pass_id: str, reason: str) -> None:
-        for stream in list(self._streams.get(pass_id, ())):
+        for stream in self._streams.of(pass_id):
             stream.push("ended", {"reason": reason})
             stream.close()
 
     @callback
     def _close_streams(self, pass_id: str) -> None:
-        for stream in list(self._streams.get(pass_id, ())):
+        for stream in self._streams.of(pass_id):
             stream.close()
 
     @callback
@@ -523,12 +550,11 @@ class GuestHub:
             return
         if status != STATUS_ACTIVE:
             return
-        if scope_changed or before != (pass_.name, pass_.expires_at):
-            for stream in self._streams.get(pass_.id, ()):
+        for stream in self._streams.of(pass_.id):
+            if before != (pass_.name, pass_.expires_at):
                 stream.push("session", {"pass": pass_.guest_info()})
-        if scope_changed:
-            for stream in self._streams.get(pass_.id, ()):
-                stream.push("rescope")
+            if scope_changed:
+                stream.rescope()
 
     # --- guests ----------------------------------------------------------------------
 
@@ -546,7 +572,8 @@ class GuestHub:
     ) -> None:
         """Run one guest action. Raises ActionError, or HomeAssistantError on failure.
 
-        The scope is resolved again here, at request time, and the pass is re-checked.
+        The scope is resolved again here, at request time, and the pass is re-checked. Once
+        started, the action is recorded even when the guest doesn't wait for the answer.
         """
         if pass_.status(dt_util.utcnow()) != STATUS_ACTIVE or (
             self.book.passes.get(pass_.id) is not pass_
@@ -561,21 +588,32 @@ class GuestHub:
             raise ActionError("not_allowed", "entity has no state")
         call = translate_action(entity_id, state.attributes, action, value)
 
-        task = self.hass.async_create_task(
+        service_call = self.hass.async_create_task(
             self.hass.services.async_call(
                 call.domain, call.service, call.data, blocking=True, context=Context()
             ),
             f"{DOMAIN} guest action",
         )
-        try:
-            async with asyncio.timeout(SERVICE_CALL_TIMEOUT):
-                await asyncio.shield(task)
-        except TimeoutError:
-            _LOGGER.debug("Guest action %s on %s still running", action, entity_id)
-        except vol.Invalid as err:
-            raise HomeAssistantError(str(err)) from err
 
-        self._record_activity(pass_, entity_id, call.service, action, call.value)
+        async def finish() -> Exception | None:
+            await asyncio.wait({service_call}, timeout=SERVICE_CALL_TIMEOUT)
+            if not service_call.done():
+                _LOGGER.debug("Guest action %s on %s still running", action, entity_id)
+            elif (err := service_call.exception()) is not None:
+                return err
+            # A reload may have replaced this hub, and its storage, meanwhile.
+            hub = get_hub(self.hass) or self
+            hub._record_activity(pass_, entity_id, call.service, action, call.value)
+            return None
+
+        # A task of its own: a guest who hangs up cancels the request, not the record.
+        error = await asyncio.shield(
+            self.hass.async_create_task(finish(), f"{DOMAIN} guest action record")
+        )
+        if isinstance(error, HomeAssistantError):
+            raise error
+        if error is not None:
+            raise HomeAssistantError(str(error) or type(error).__name__) from error
 
     @callback
     def _record_activity(
