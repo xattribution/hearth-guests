@@ -63,10 +63,13 @@ from .passes import STATUS_ACTIVE, STATUS_PAUSED, UNSET, Pass, PassBook, format_
 from .ratelimit import ActionLimiter, BadTokenLimiter
 from .scope import (
     ActionError,
+    DeviceLabel,
+    EntityLabel,
     EntityRecord,
     RegistrySnapshot,
     Scope,
     guest_entity,
+    guest_name,
     resolve_scope,
     translate_action,
 )
@@ -79,8 +82,9 @@ SERVICE_CALL_TIMEOUT = 10
 # last_seen is only persisted when it moved by more than this (avoids a write per request).
 LAST_SEEN_RESOLUTION = 60
 
-# Registry changes that can move an entity in or out of a pass. Others happen all the time (a
-# media player's features change with what it plays).
+# Registry changes that can move an entity in or out of a pass, or that rename it: another in the
+# room may then need its device's name too (guest_name). Others happen all the time (a media
+# player's features change with what it plays).
 SCOPE_FIELDS = frozenset(
     {
         "area_id",
@@ -90,6 +94,8 @@ SCOPE_FIELDS = frozenset(
         "entity_category",
         "entity_id",
         "hidden_by",
+        "name",
+        "name_by_user",
         "original_device_class",
     }
 )
@@ -117,7 +123,7 @@ def members_changed(data: Mapping[str, Any]) -> bool:
 
 @callback
 def _moves_entities(data: Mapping[str, Any]) -> bool:
-    """True for a registry change that can alter what a pass reaches."""
+    """True for a registry change that can alter what a pass reaches, or what that is called."""
     return "changes" not in data or not SCOPE_FIELDS.isdisjoint(data["changes"])
 
 
@@ -249,6 +255,10 @@ class GuestHub:
         """Snapshot the entity, device and area registries plus state-only entities."""
         records: dict[str, EntityRecord] = {}
 
+        def state_name(entity_id: str) -> str:
+            state = self.hass.states.get(entity_id)
+            return state.name if state else ""
+
         def state_class(entity_id: str) -> str | None:
             state = self.hass.states.get(entity_id)
             value = state.attributes.get("device_class") if state else None
@@ -269,6 +279,7 @@ class GuestHub:
                     str(device_class) if device_class else state_class(entry.entity_id)
                 ),
                 members=_members(self.hass.states.get(entry.entity_id)),
+                name=state_name(entry.entity_id),
                 is_group=entry.platform == "group",
             )
         for entity_id in self.hass.states.async_entity_ids():
@@ -277,6 +288,7 @@ class GuestHub:
                     entity_id=entity_id,
                     device_class=state_class(entity_id),
                     members=_members(self.hass.states.get(entity_id)),
+                    name=state_name(entity_id),
                 )
         devices = dr.async_get(self.hass)
         return RegistrySnapshot(
@@ -299,14 +311,42 @@ class GuestHub:
         return resolve_scope(scope, snapshot or self.snapshot())
 
     @callback
-    def guest_entity(self, entity_id: str, area_id: str | None) -> dict[str, Any] | None:
-        """GuestEntity for one entity, or None when it has no state."""
+    def _label(self, state: State) -> EntityLabel:
+        """What an entity is called (guest_name)."""
+        entry = er.async_get(self.hass).async_get(state.entity_id)
+        if entry is None:
+            return EntityLabel(state.name)
+        device = (
+            dr.async_get(self.hass).async_get(entry.device_id) if entry.device_id else None
+        )
+        return EntityLabel(
+            state.name,
+            entry.name,
+            DeviceLabel(device.name, device.name_by_user, device.manufacturer, device.model)
+            if device is not None
+            else None,
+            entry.original_name,
+        )
+
+    @callback
+    def guest_entity(
+        self, entity_id: str, resolved: Mapping[str, str | None]
+    ) -> dict[str, Any] | None:
+        """GuestEntity for one entity of a resolved scope, or None when it has no state."""
         state = self.hass.states.get(entity_id)
         if state is None:
             return None
+        area_id = resolved[entity_id]
+        beside = (
+            self._label(other)
+            for other_id, area in resolved.items()
+            if area == area_id
+            and other_id != entity_id
+            and (other := self.hass.states.get(other_id)) is not None
+        )
         return guest_entity(
             entity_id,
-            name=state.name,
+            name=guest_name(self._label(state), beside),
             state=state.state,
             attributes=state.attributes,
             area_id=area_id,
@@ -316,7 +356,7 @@ class GuestHub:
     @callback
     def guest_entities(self, resolved: dict[str, str | None]) -> list[dict[str, Any]]:
         """GuestEntities for a resolved scope (entities without a state are skipped)."""
-        entities = (self.guest_entity(eid, area) for eid, area in resolved.items())
+        entities = (self.guest_entity(entity_id, resolved) for entity_id in resolved)
         return [entity for entity in entities if entity is not None]
 
     @callback
@@ -335,6 +375,7 @@ class GuestHub:
         )
         return {
             "api_version": API_VERSION,
+            "version": VERSION,
             "pass": pass_.guest_info(),
             "server_time": dt_util.utcnow().replace(microsecond=0).isoformat(),
             "home_name": self.hass.config.location_name,

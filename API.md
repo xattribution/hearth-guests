@@ -57,7 +57,9 @@ Resolution:
 5. Covers that let someone in (device class `garage`, `gate` or `door`) need the `locks`
    capability as well as `covers`. Without `locks` they are left out, including when listed in
    `entities` or reached through a device. The device class is the entity registry's (the
-   user's override, else the integration's), else the state's `device_class` attribute.
+   user's override, else the integration's), else the state's `device_class` attribute. A cover
+   without one counts when its name says garage or gate and nothing about windows, shades, blinds,
+   curtains, awnings, shutters or screens (since 0.6.0; many garage openers don't set a class).
    Feature `access_covers_need_locks`.
 6. Scenes and groups act on their members (the state's `entity_id` attribute), and Home
    Assistant forwards a call through groups inside groups. So every entity reached that way, at
@@ -83,6 +85,11 @@ Resolution:
 | `covers` | `cover` | `open`, `close`, `stop`, `set_position` (0–100). Blinds, shades, awnings, windows and the like; garage doors, gates and doors also need `locks` (rule 5) |
 | `media` | `media_player` | `turn_on`, `turn_off`, `play_pause`, `next`, `previous`, `set_volume` (0–100), `mute` (bool) |
 | `scenes` | `scene` | `activate` |
+
+Home Assistant refuses a move a cover doesn't declare, so `open`, `close` and `stop` go to one it
+does: a cover that only turns its slats (tilt features, and none for opening, closing or a position)
+turns them with the tilt services, and one that only takes a position or an angle is sent to its end.
+A cover that both travels and tilts travels; guests can't turn its slats.
 
 There is never any capability for alarm panels, cameras, scripts, automations, buttons,
 sensors' raw data, or anything else.
@@ -199,7 +206,7 @@ tunnel, not someone who has the link and knows the setup.
 | method & path | auth | description |
 |---|---|---|
 | `GET /hearth-guest` | none | The web guest panel (HTML). It reads the token from the URL fragment `#t=…` (never sent to the server), stores it in localStorage, and strips the fragment from the address bar. |
-| `GET /api/hearth_guests/guest/session` | token | `{api_version, pass: {name, expires_at, permanent}, server_time, home_name, areas: [{area_id, name}], entities: [GuestEntity]}` |
+| `GET /api/hearth_guests/guest/session` | token | `{api_version, version, pass: {name, expires_at, permanent}, server_time, home_name, areas: [{area_id, name}], entities: [GuestEntity]}`. `version` is the integration's (absent before 0.6.0): the names of a home that sends it are shown as they come. |
 | `GET /api/hearth_guests/guest/events` | token | Server-sent events (`text/event-stream`), described below |
 | `POST /api/hearth_guests/guest/action` | token | Body `{entity_id, action, value?}`. Returns `{ok: true}`. Returns 403 `{error: "not_allowed"}` when the action is outside the scope, and 400 `{error: "bad_value"}` for an invalid value or a malformed body (413 when the body is over 4 KiB, 408 when it hasn't arrived within 10 s). The pass is checked once the whole body is in. Returns 502 `{error: "failed"}` when Home Assistant rejects or fails the service call; a call still running after 10 s counts as done. Every action that ran is recorded and fires `hearth_guests_action`, also when the guest disconnected before the answer. Returns 429 `{error: "too_fast"}`, without running the action, past 30 actions at once or 3 a second for one pass; it clears within seconds, unlike `rate_limited`. |
 | `GET /api/hearth_guests/app.json` | none (LAN) | `{version_name, version_code, size, sha256}`, or 404 when no APK has been shared |
@@ -243,8 +250,25 @@ there is something to send, and when the pass has more than 64 streams open (its
 }
 ```
 
-`name` is the entity's name as Foyer shows it to the owner: without the serial numbers and MAC
-addresses that integrations put in names, and without words that repeat.
+`name` is what the owner's app calls the entity, ready to show. A name someone typed for it is sent
+just as they typed it, without the device's name that Home Assistant puts in front since 2026.11
+("Bedside Lamp", not "Hue White 1234 Bedside Lamp"). The device's name comes with it only when it
+takes both to say which one it is:
+
+- a typed name that is only a number or a letter ("2"), a place on the device ("Left"), a kind of thing
+  ("Lock") or the rest of a phrase ("(Den)"): "Front Door Lock". A kind of thing stays alone when its
+  device goes by what was bought ("Lamp" on "Hue White 1234"), or is a plug or a switch that the thing
+  hangs on ("Fan" on "Power Strip");
+- a name typed for two things in the same room of the pass, where that tells them apart: "Left
+  Nightstand Lamp".
+
+A name nobody typed is Home Assistant's, without the serial numbers and MAC addresses that
+integrations put in names, and without words that repeat. A name typed for its device stays as typed
+in it. When a rename changes what something is called, its `state` event carries the new `name`.
+
+`state` is Home Assistant's. A cover that only turns its slats and whose state is `unknown` is `open`
+or `closed` by how they lie, when it says. Any other cover that is `unknown` can still be moved: only
+`unavailable` means it is offline.
 
 Attributes are whitelisted:
 
@@ -258,7 +282,8 @@ Attributes are whitelisted:
 - `icon`.
 
 `actions` lists only what the entity supports (for example no `set_brightness` for an on/off
-light, no `set_position` for a cover without positioning), based on its supported features;
+light, no `set_position` for a cover without positioning or one that only turns its slats), based on
+its supported features;
 an action that is not listed is refused with `not_allowed`.
 
 Nothing else is passed through. In particular there are no entity pictures, no tokens and

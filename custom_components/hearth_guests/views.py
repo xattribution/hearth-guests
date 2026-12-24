@@ -340,7 +340,7 @@ class GuestEventsView(_GuestView):
                 return
             if members_changed(event.data):
                 return  # The hub asks for a rescope, which sends it if it still belongs.
-            entity = hub.guest_entity(entity_id, resolved[entity_id])
+            entity = hub.guest_entity(entity_id, resolved)
             if entity is not None:
                 stream.push("state", entity)
 

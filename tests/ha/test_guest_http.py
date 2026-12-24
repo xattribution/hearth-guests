@@ -19,6 +19,7 @@ from pytest_homeassistant_custom_component.common import (
     async_mock_service,
 )
 
+from homeassistant.components.cover import CoverEntityFeature
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
@@ -35,6 +36,7 @@ from custom_components.hearth_guests.const import (
     MAX_ACTION_BODY,
     MAX_STREAMS_PER_PASS,
     RATE_LIMIT_FAILURES,
+    VERSION,
 )
 from custom_components.hearth_guests.views import request_is_lan
 
@@ -101,6 +103,7 @@ async def test_session(
     assert resp.headers["Cache-Control"] == "no-store"
     data = await resp.json()
     assert data["api_version"] == 1
+    assert data["version"] == VERSION
     assert data["home_name"] == "Test Home"
     assert data["pass"] == {
         "name": "Sam",
@@ -223,6 +226,140 @@ async def test_actions(
         }
     )
     await refused({"entity_id": home["light"], "action": "turn_on"}, 403, "not_allowed")
+
+
+async def test_a_garage_door_without_a_class_stays_shut(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """A pass for blinds neither shows nor opens a garage door that only its name gives away."""
+    ent_reg = er.async_get(hass)
+    door = ent_reg.async_get_or_create(
+        "cover", "test", "opener", suggested_object_id="opener"
+    ).entity_id
+    ent_reg.async_update_entity(door, area_id=home["living"])
+    hass.states.async_set(door, "closed", {"friendly_name": "Garage Door"})
+    calls = async_mock_service(hass, "cover", "open_cover")
+    client = await hass_client_no_auth()
+
+    async def tries(capabilities: list[str]) -> tuple[list[str], int]:
+        pass_ = await _create(ws, scope={"capabilities": capabilities, "all_areas": True})
+        headers = _h(pass_["token"])
+        session = await (await client.get(SESSION, headers=headers)).json()
+        body = {"entity_id": door, "action": "open"}
+        resp = await client.post(ACTION, json=body, headers=headers)
+        return [entity["entity_id"] for entity in session["entities"]], resp.status
+
+    assert await tries(["covers"]) == ([], 403)
+    assert not calls
+    seen, status = await tries(["covers", "locks"])
+    assert door in seen and status == 200
+    assert len(calls) == 1
+
+
+async def test_blinds_that_only_turn(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """Open and close turn the slats of a cover that only has those, by services it takes."""
+    ent_reg = er.async_get(hass)
+    blinds = ent_reg.async_get_or_create(
+        "cover", "test", "slats", suggested_object_id="slats", original_device_class="blind"
+    ).entity_id
+    ent_reg.async_update_entity(blinds, area_id=home["living"])
+    features = (
+        CoverEntityFeature.OPEN_TILT
+        | CoverEntityFeature.CLOSE_TILT
+        | CoverEntityFeature.STOP_TILT
+        | CoverEntityFeature.SET_TILT_POSITION
+    )
+    # Whether a blind like this is open can be something Home Assistant doesn't know.
+    hass.states.async_set(
+        blinds, "unknown", {"supported_features": features, "current_tilt_position": 0}
+    )
+    calls = {
+        service: async_mock_service(hass, "cover", service)
+        for service in ("open_cover", "open_cover_tilt", "close_cover_tilt", "stop_cover_tilt")
+    }
+    pass_ = await _create(ws, scope={"capabilities": ["covers"], "all_areas": True})
+    client = await hass_client_no_auth()
+    headers = _h(pass_["token"])
+
+    session = await (await client.get(SESSION, headers=headers)).json()
+    (entity,) = session["entities"]
+    assert (entity["entity_id"], entity["state"]) == (blinds, "closed")
+    assert entity["actions"] == ["open", "close", "stop"]
+
+    for action in ("open", "close", "stop"):
+        resp = await client.post(
+            ACTION, json={"entity_id": blinds, "action": action}, headers=headers
+        )
+        assert resp.status == 200, await resp.text()
+    assert {name: len(made) for name, made in calls.items()} == {
+        "open_cover": 0,
+        "open_cover_tilt": 1,
+        "close_cover_tilt": 1,
+        "stop_cover_tilt": 1,
+    }
+    assert calls["open_cover_tilt"][0].data == {"entity_id": blinds}
+    resp = await client.post(
+        ACTION, json={"entity_id": blinds, "action": "set_position", "value": 50}, headers=headers
+    )
+    assert resp.status == 403
+
+    # A pass for something else still doesn't reach them.
+    other = await _create(ws, scope={"capabilities": ["lights"], "all_areas": True})
+    resp = await client.post(
+        ACTION, json={"entity_id": blinds, "action": "open"}, headers=_h(other["token"])
+    )
+    assert resp.status == 403
+
+
+async def test_names_someone_typed(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    home: dict,
+) -> None:
+    """A name typed in Home Assistant reaches guests as it is, whatever is put in front of it."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    config_entry = hass.config_entries.async_entries("test")[0]
+    device = dev_reg.async_get_or_create(
+        config_entry_id=config_entry.entry_id, identifiers={("test", "lamp")}, name="Lamp 0123456789AB"
+    )
+    dev_reg.async_update_device(device.id, area_id=home["living"])
+    lamp = ent_reg.async_get_or_create(
+        "light", "test", "lamp", suggested_object_id="lamp", device_id=device.id
+    ).entity_id
+    pass_ = await _create(ws)
+    client = await hass_client_no_auth()
+
+    async def name() -> str:
+        session = await (await client.get(SESSION, headers=_h(pass_["token"]))).json()
+        return next(e["name"] for e in session["entities"] if e["entity_id"] == lamp)
+
+    hass.states.async_set(lamp, "on", {"friendly_name": "Lamp 0123456789AB"})
+    assert await name() == "Lamp"
+    dev_reg.async_update_device(device.id, name_by_user="Bora Bora")
+    hass.states.async_set(lamp, "on", {"friendly_name": "Bora Bora Lamp 0123456789AB"})
+    assert await name() == "Bora Bora Lamp"
+    ent_reg.async_update_entity(lamp, name="No No Lamp")
+    for friendly_name in ("No No Lamp", "Bora Bora No No Lamp"):  # Until 2026.10, and since.
+        hass.states.async_set(lamp, "on", {"friendly_name": friendly_name})
+        assert await name() == "No No Lamp"
+    # Another in the room by the same name: now it takes the device's to tell them apart.
+    other = ent_reg.async_get_or_create("light", "test", "other", suggested_object_id="other")
+    ent_reg.async_update_entity(other.entity_id, name="No No Lamp", area_id=home["living"])
+    hass.states.async_set(other.entity_id, "on", {"friendly_name": "No No Lamp"})
+    assert await name() == "Bora Bora No No Lamp"
 
 
 async def test_action_service_failure(

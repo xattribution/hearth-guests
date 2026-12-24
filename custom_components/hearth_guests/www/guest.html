@@ -880,7 +880,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     return { el: el, update: function (e) { last = e; paint(e); } };
   }
 
-  // Covers: open / stop / close.
+  // Covers: open / stop / close. Many can't tell where they are: "unknown" still moves.
   function coverTile(e0) {
     var id = e0.entity_id;
     var top = head("blinds");
@@ -890,9 +890,20 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       close: h("button", { class: "icon-btn", type: "button", "aria-label": "Close " + e0.name }, icon("down"))
     };
     var GUESS = { open: "opening", close: "closing", stop: null };
+    var guess = null, known = e0;
     Object.keys(buttons).forEach(function (action) {
       buttons[action].addEventListener("click", function () {
-        act(id, action, undefined, GUESS[action] ? function (x) { x.state = GUESS[action]; return x; } : null);
+        var now = entities.get(id);
+        var mine = null;
+        if (now !== guess) known = now;
+        act(id, action, undefined, GUESS[action] ? function (x) { x.state = GUESS[action]; guess = mine = x; return x; } : null).then(function () {
+          // One that was open already, or can't tell, reports nothing: back to what the home last said.
+          if (mine) setTimeout(function () {
+            if (entities.get(id) !== mine) return;
+            entities.set(id, known);
+            renderEntity(id);
+          }, 5000);
+        });
       });
     });
     var el = h("div", { class: "tile cover" }, top.el, h("div", { class: "row" }, buttons.open, buttons.stop, buttons.close));
@@ -900,14 +911,15 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       el: el,
       update: function (e) {
         var pos = e.attributes.current_position;
+        var gone = e.state === "unavailable";
         top.name.textContent = e.name;
-        top.status.textContent = unavailable(e) ? "No Response"
+        top.status.textContent = gone ? "No Response" : e.state === "unknown" ? "—"
           : titleCase(e.state) + (typeof pos === "number" && e.state === "open" ? " · " + pos + "%" : "");
         el.classList.toggle("on", e.state === "open" || e.state === "opening");
-        el.classList.toggle("unavailable", unavailable(e));
+        el.classList.toggle("unavailable", gone);
         Object.keys(buttons).forEach(function (action) {
           buttons[action].classList.toggle("hidden", !has(e, action));
-          buttons[action].disabled = unavailable(e);
+          buttons[action].disabled = gone;
         });
       }
     };
@@ -1012,7 +1024,8 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   function onEvent(type, data) {
     if (ended) return;
     if (type === "state" && data && data.entity_id) {
-      if (!tiles.has(data.entity_id)) { scheduleSessionReload(); return; }
+      var shown = tiles.has(data.entity_id) ? entities.get(data.entity_id) : null;
+      if (!shown || shown.name !== data.name) { scheduleSessionReload(); return; } // new, or renamed: draw it all again
       entities.set(data.entity_id, data);
       renderEntity(data.entity_id);
     } else if (type === "session") {

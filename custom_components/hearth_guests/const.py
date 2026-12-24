@@ -11,7 +11,7 @@ from typing import Final
 
 DOMAIN: Final = "hearth_guests"
 NAME: Final = "Foyer Guests"
-VERSION: Final = "0.5.0"
+VERSION: Final = "0.6.0"
 
 # Bump together with API.md and the app's GuestApi.kt.
 API_VERSION: Final = 1
@@ -126,7 +126,8 @@ DOMAIN_ACTIONS: Final[dict[str, tuple[str, ...]]] = {
 }
 
 # Covers that let someone into the home (API.md, "Scope" rule 5): garage doors, gates and
-# doors. They resolve only for passes that also grant "locks", never for "covers" alone.
+# doors. They resolve only for passes that also grant "locks", never for "covers" alone. A cover
+# without a device class goes by its name (scope.py, `is_access_cover`).
 ACCESS_COVER_CLASSES: Final = frozenset({"garage", "gate", "door"})
 
 CAPABILITIES: Final = tuple(CAPABILITY_DOMAINS)

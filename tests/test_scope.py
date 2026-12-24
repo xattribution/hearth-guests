@@ -9,6 +9,8 @@ import pytest
 from hearth_guests.const import CAPABILITY_DOMAINS, DOMAIN_ACTIONS, PRESETS
 from hearth_guests.scope import (
     ActionError,
+    DeviceLabel,
+    EntityLabel,
     RegistrySnapshot,
     Scope,
     ScopeError,
@@ -16,6 +18,8 @@ from hearth_guests.scope import (
     entity_actions,
     guest_attributes,
     guest_entity,
+    guest_name,
+    guest_state,
     resolve_scope,
     translate_action,
 )
@@ -212,6 +216,79 @@ def test_entity_actions_feature_filtering() -> None:
     assert entity_actions("lock", {"supported_features": 0}) == ["lock", "unlock"]
 
 
+# Home Assistant's CoverEntityFeature.
+OPEN, CLOSE, SET_POSITION, STOP = 1, 2, 4, 8
+OPEN_TILT, CLOSE_TILT, STOP_TILT, SET_TILT = 16, 32, 64, 128
+TILT_MOTOR = OPEN_TILT | CLOSE_TILT | STOP_TILT | SET_TILT
+
+
+@pytest.mark.parametrize(
+    ("features", "actions"),
+    [
+        # A cover that only turns its slats opens, closes and stops them. Never a position.
+        (TILT_MOTOR, ["open", "close", "stop"]),
+        (OPEN_TILT | CLOSE_TILT, ["open", "close"]),
+        (SET_TILT, ["open", "close"]),
+        (OPEN_TILT, ["open"]),
+        # One that also travels keeps to what it has for that: its slats aren't offered.
+        (OPEN | CLOSE | STOP | TILT_MOTOR, ["open", "close", "stop"]),
+        (OPEN | CLOSE | TILT_MOTOR, ["open", "close"]),
+        (CLOSE | TILT_MOTOR, ["close"]),
+        # One that only takes a position can be sent to its ends.
+        (SET_POSITION, ["open", "close", "set_position"]),
+        (SET_POSITION | STOP | TILT_MOTOR, ["open", "close", "stop", "set_position"]),
+        # Nothing to do with a cover that does nothing, or only stops.
+        (0, []),
+        (STOP_TILT, []),
+        (STOP, ["stop"]),
+    ],
+)
+def test_cover_actions(features: int, actions: list[str]) -> None:
+    """What a guest can do with a cover follows from what it can do itself."""
+    attributes = {"supported_features": features}
+    assert entity_actions("cover", attributes) == actions
+    for action in ("open", "close", "stop", "set_position"):
+        if action in actions:
+            translate_action("cover.a", attributes, action, 50)
+        else:
+            with pytest.raises(ActionError) as err:
+                translate_action("cover.a", attributes, action, 50)
+            assert err.value.code == "not_allowed"
+
+
+@pytest.mark.parametrize(
+    ("state", "attributes", "seen"),
+    [
+        # What Home Assistant says stands, whatever the slats do.
+        ("open", {"current_tilt_position": 0}, "open"),
+        ("closed", {"current_tilt_position": 100}, "closed"),
+        ("unavailable", {"current_tilt_position": 100}, "unavailable"),
+        # When it doesn't know, how the slats lie does.
+        ("unknown", {"current_tilt_position": 0}, "closed"),
+        ("unknown", {"current_tilt_position": 40}, "open"),
+        ("unknown", {"current_tilt_position": 100}, "open"),
+        # Slats that turn past flat are closed at both ends.
+        ("unknown", {"current_tilt_position": 100, "closed_tilt_positions": [0, 100]}, "closed"),
+        ("unknown", {"current_tilt_position": 50, "closed_tilt_positions": [0, 100]}, "open"),
+        ("unknown", {}, "unknown"),
+        ("unknown", {"current_tilt_position": "half"}, "unknown"),
+    ],
+)
+def test_state_of_a_cover_that_only_turns(
+    state: str, attributes: dict[str, object], seen: str
+) -> None:
+    """Slats that say how they lie are open or closed for guests."""
+    turns = {"supported_features": TILT_MOTOR, **attributes}
+    assert guest_state("cover", state, turns) == seen
+    entity = guest_entity("cover.a", name="A", state=state, attributes=turns, area_id=None)
+    assert entity["state"] == seen
+    assert entity["attributes"] == {}  # the slats' angle isn't passed on
+    # A cover that travels, or anything else, is only ever what Home Assistant says.
+    travels = {**turns, "supported_features": OPEN | CLOSE | TILT_MOTOR}
+    assert guest_state("cover", state, travels) == state
+    assert guest_state("light", state, turns) == state
+
+
 # --- GuestEntity -------------------------------------------------------------------------
 
 
@@ -337,8 +414,77 @@ def test_guest_entity_shape() -> None:
 def test_guests_read_names_without_serial_numbers(raw: str, clean: str) -> None:
     """The same rule as the app's own names (HomeBuilder.prettify)."""
     assert clean_name(raw) == clean
-    entity = guest_entity("light.a", name=raw, state="on", attributes={}, area_id=None)
-    assert entity["name"] == clean
+    assert guest_name(EntityLabel(raw)) == clean
+
+
+HUE = DeviceLabel("Hue White 1234", manufacturer="Signify Netherlands B.V.", model="LCA001")
+
+
+@pytest.mark.parametrize(
+    ("name", "typed", "device", "shown"),
+    [
+        # Until 2026.10 Home Assistant's name is what someone typed, and nothing more.
+        ("Bora Bora Lamp", "Bora Bora Lamp", None, "Bora Bora Lamp"),
+        ("ROOM_A Lamp 20260101AB", "ROOM_A Lamp 20260101AB", None, "ROOM_A Lamp 20260101AB"),
+        # Since then the device's name comes first. Guests read what was typed.
+        ("Hue White 1234 Bedside Lamp", "Bedside Lamp", HUE, "Bedside Lamp"),
+        (
+            "Bora Bora No No Fan",
+            "No No Fan",
+            DeviceLabel("Fan 0123456789AB", name_by_user="Bora Bora"),
+            "No No Fan",
+        ),
+        # What says only a kind of thing goes with its device's name, if it has one.
+        ("Front Door Lock", "Lock", DeviceLabel("Front Door"), "Front Door Lock"),
+        ("Island 0123456789AB Left", "Left", DeviceLabel("Island 0123456789AB"), "Island Left"),
+        ("Desk 2 Light 1", "Light 1", DeviceLabel("Plug", name_by_user="Desk 2"), "Desk 2 Light 1"),
+        ("Hue White 1234 Light", "Light", HUE, "Light"),
+        # A name that's stale, or put together some other way, doesn't come back.
+        ("Lamp 0123456789AB", "Reading Light", DeviceLabel(name_by_user="Desk"), "Reading Light"),
+        # Typed for the device, whose main entity goes by it, and what's its own is tidied.
+        ("No No Fan", None, DeviceLabel(name_by_user="No No Fan"), "No No Fan"),
+        (
+            "Bora Bora 0123456789AB Power",
+            None,
+            DeviceLabel(name_by_user="Bora Bora"),
+            "Bora Bora Power",
+        ),
+        ("Front Door Front Door Lock", None, DeviceLabel(name_by_user="Front Door"), "Front Door Lock"),
+        (
+            "Office Ceiling Fan Ceiling Fan Light",
+            None,
+            DeviceLabel(name_by_user="Office Ceiling Fan"),
+            "Office Ceiling Fan Light",
+        ),
+        ("front door Front Door Lock", None, DeviceLabel(name_by_user="front door"), "front door Lock"),
+        # A word has to match whole, and a name that isn't there changes nothing.
+        ("Hallway Lamp 0123456789AB", None, DeviceLabel(name_by_user="Hall"), "Hallway Lamp"),
+        ("Lamp 0123456789AB", "", DeviceLabel(name_by_user=""), "Lamp"),
+        ("Lamp 0123456789AB", " ", DeviceLabel(name_by_user=" "), "Lamp"),
+        ("", None, None, ""),
+    ],
+)
+def test_names_someone_typed_stay(
+    name: str, typed: str | None, device: DeviceLabel | None, shown: str
+) -> None:
+    """Only what an integration put in a name is tidied, as in the apps."""
+    assert guest_name(EntityLabel(name, typed, device)) == shown
+
+
+def test_two_in_a_room_say_whose_they_are() -> None:
+    """The same name typed twice: each gets its device's, where Home Assistant puts it."""
+    left = EntityLabel("Nightstand 0123456789AB Lamp A", "Lamp A", DeviceLabel("Nightstand 0123456789AB"))
+    reading = EntityLabel("Hue White 1234 Reading Light", "Reading Light", HUE)
+    chair = EntityLabel("Armchair Reading light", "Reading light", DeviceLabel("Armchair"))
+    plain = EntityLabel("Reading Light", "Reading Light", DeviceLabel("Desk"))
+    made_up = EntityLabel("Reading Light 0123456789AB")
+    assert guest_name(reading, [chair, left]) == "Hue White 1234 Reading Light"
+    assert guest_name(chair, [left, reading]) == "Armchair Reading light"
+    # Home Assistant shows this one's name by itself, so there's nothing to put in front.
+    assert guest_name(plain, [reading]) == "Reading Light"
+    # Not for one alone, nor for one whose integration happens to call it that.
+    assert guest_name(reading, [left, made_up]) == "Reading Light"
+    assert guest_name(reading) == "Reading Light"
 
 
 # --- action translation ------------------------------------------------------------------
@@ -380,6 +526,58 @@ def test_translate_action(
     assert (call.domain, call.service) == service
     assert call.data == {"entity_id": entity_id, **extra}
     assert call.value == stored
+
+
+@pytest.mark.parametrize(
+    ("attributes", "action", "service", "extra"),
+    [
+        ({"supported_features": TILT_MOTOR}, "open", "open_cover_tilt", {}),
+        ({"supported_features": TILT_MOTOR}, "close", "close_cover_tilt", {}),
+        ({"supported_features": TILT_MOTOR}, "stop", "stop_cover_tilt", {}),
+        # Slats that only take an angle are sent to where they are open or closed.
+        ({"supported_features": SET_TILT}, "open", "set_cover_tilt_position", {"tilt_position": 100}),
+        ({"supported_features": SET_TILT}, "close", "set_cover_tilt_position", {"tilt_position": 0}),
+        (
+            {"supported_features": SET_TILT, "open_tilt_position": 50, "closed_tilt_positions": [100, 0]},
+            "open",
+            "set_cover_tilt_position",
+            {"tilt_position": 50},
+        ),
+        (
+            {"supported_features": SET_TILT, "open_tilt_position": 50, "closed_tilt_positions": [100, 0]},
+            "close",
+            "set_cover_tilt_position",
+            {"tilt_position": 100},
+        ),
+        (
+            {"supported_features": SET_TILT, "open_tilt_position": 900, "closed_tilt_positions": ["x", None]},
+            "open",
+            "set_cover_tilt_position",
+            {"tilt_position": 100},
+        ),
+        (
+            {"supported_features": SET_TILT, "open_tilt_position": 900, "closed_tilt_positions": ["x", None]},
+            "close",
+            "set_cover_tilt_position",
+            {"tilt_position": 0},
+        ),
+        # One that travels is opened and closed as before, whatever its slats can do.
+        ({"supported_features": OPEN | CLOSE | STOP | TILT_MOTOR}, "open", "open_cover", {}),
+        ({"supported_features": OPEN | CLOSE | STOP | TILT_MOTOR}, "stop", "stop_cover", {}),
+        # One that only takes a position is sent to its end.
+        ({"supported_features": SET_POSITION}, "open", "set_cover_position", {"position": 100}),
+        ({"supported_features": SET_POSITION}, "close", "set_cover_position", {"position": 0}),
+        ({"supported_features": OPEN | SET_POSITION}, "open", "open_cover", {}),
+    ],
+)
+def test_translate_cover_moves(
+    attributes: dict[str, object], action: str, service: str, extra: dict[str, object]
+) -> None:
+    """Home Assistant refuses a move a cover doesn't declare, so it gets one it does."""
+    call = translate_action("cover.a", attributes, action, "ignored")
+    assert (call.domain, call.service) == ("cover", service)
+    assert call.data == {"entity_id": "cover.a", **extra}
+    assert call.value is None
 
 
 CLIMATE = {"min_temp": 60, "max_temp": 86, "hvac_modes": ["off", "cool", "fan_only"]}
@@ -481,6 +679,45 @@ def test_covers_alone_never_reach_garage_doors_or_gates() -> None:
         entities=("cover.garage", "cover.gate"),  # even listed explicitly
     )
     assert list(resolve_scope(scope, _covers_home())) == ["cover.awning", "cover.blinds"]
+
+
+@pytest.mark.parametrize(
+    ("name", "lets_in"),
+    [
+        ("Garage Door", True),
+        ("Double garage", True),
+        ("Driveway Gate", True),
+        ("Garage Doors", True),
+        ("Garage Window Blinds", False),
+        ("Garage Curtain", False),
+        ("Investigate", False),
+        ("Patio Door", False),  # as likely what hangs in front of it
+        ("Living Room", False),
+    ],
+)
+def test_a_cover_without_a_class_goes_by_its_name(name: str, lets_in: bool) -> None:
+    """Rule 5: many garage openers don't set a device class. The apps show them as garages too."""
+    snapshot = RegistrySnapshot.build(
+        entities=[
+            {"entity_id": "cover.it", "area_id": "drive", "name": name},
+            {"entity_id": "cover.all", "area_id": "drive", "members": ("cover.it",)},
+        ],
+        areas={"drive": "Drive"},
+    )
+    covers = Scope(capabilities=("covers",), all_areas=True, entities=("cover.it",))
+    assert list(resolve_scope(covers, snapshot)) == ([] if lets_in else ["cover.all", "cover.it"])
+    both = Scope(capabilities=("covers", "locks"), all_areas=True)
+    assert list(resolve_scope(both, snapshot)) == ["cover.all", "cover.it"]
+
+
+def test_a_device_class_says_more_than_a_name() -> None:
+    """The owner can say what a cover is, whatever it's called."""
+    snapshot = RegistrySnapshot.build(
+        entities=[
+            {"entity_id": "cover.a", "area_id": "x", "name": "Garage", "device_class": "shade"},
+        ],
+    )
+    assert list(resolve_scope(Scope(capabilities=("covers",), all_areas=True), snapshot)) == ["cover.a"]
 
 
 def test_locks_grant_access_covers() -> None:
