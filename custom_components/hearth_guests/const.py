@@ -11,7 +11,7 @@ from typing import Final
 
 DOMAIN: Final = "hearth_guests"
 NAME: Final = "Foyer Guests"
-VERSION: Final = "0.4.0"
+VERSION: Final = "0.5.0"
 
 # Bump together with API.md and the app's GuestApi.kt.
 API_VERSION: Final = 1
@@ -38,6 +38,7 @@ PURGE_AFTER: Final = timedelta(days=30)
 MAX_PASS_LIFE: Final = timedelta(days=3653)  # Ten years; a pass for longer has no end date.
 MAX_NAME_LENGTH: Final = 64
 ACTIVITY_MAX: Final = 200
+LINK_HOSTS_MAX: Final = 8  # Addresses the owner chose for links; the newest are kept.
 LAST_SEEN_SAVE_DELAY: Final = 10  # seconds; debounced save for activity / last_seen
 
 # Guest HTTP.

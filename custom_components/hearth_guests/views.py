@@ -45,7 +45,15 @@ from .const import (
     URL_OWNER_APK,
 )
 from .hub import GuestHub, get_hub, members_changed
-from .netcheck import FORWARDING_HEADERS, home_networks, is_lan_address
+from .netcheck import (
+    FORWARDING_HEADERS,
+    home_networks,
+    is_lan_address,
+    is_lan_host,
+    is_this_machine,
+    names_host,
+    url_host,
+)
 from .passes import STATUS_EXPIRED, STATUS_PAUSED, Pass
 from .scope import ActionError
 from .webapp import FoyerAppView, FoyerRedirectView
@@ -102,15 +110,33 @@ async def request_is_lan(hass: HomeAssistant, request: web.Request) -> bool:
     (remote UI) requests reach HA from a local address, so they are recognised through HA's
     own cloud check; if that check is unavailable or fails while the cloud integration is
     loaded, the request is refused.
+
+    A tunnel's requests come from a local address too, so the address in the Host header must be
+    the home's as well: a local one, the internal URL's, or one the owner chose for guest links.
+    The last may be what a tunnel is called on the internet, so it doesn't count from Home
+    Assistant's own machine, where a tunnel to it ends. Anyone can forge that header, but a link
+    that got out and is simply opened stops here.
     """
     try:
-        if not is_lan_address(request.remote) and (
-            any(header in request.headers for header in FORWARDING_HEADERS)
-            or not is_lan_address(
-                request.remote, home_networks(await network.async_get_adapters(hass))
-            )
-        ):
-            return False
+        on_lan = is_lan_address(request.remote)
+        if not on_lan or not is_lan_host(request.host):
+            adapters = await network.async_get_adapters(hass)
+            home = home_networks(adapters)
+            if not on_lan and (
+                any(header in request.headers for header in FORWARDING_HEADERS)
+                or not is_lan_address(request.remote, home)
+            ):
+                return False
+            if not (
+                is_lan_host(request.host, home)
+                or names_host(request.host, [url_host(hass.config.internal_url)])
+                or (
+                    (hub := get_hub(hass)) is not None
+                    and names_host(request.host, hub.link_hosts)
+                    and not is_this_machine(request.remote, adapters)
+                )
+            ):
+                return False
         if is_cloud_connection is None:
             return "cloud" not in hass.config.components
         return not is_cloud_connection(hass)

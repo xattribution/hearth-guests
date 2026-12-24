@@ -12,6 +12,7 @@ from hearth_guests.scope import (
     RegistrySnapshot,
     Scope,
     ScopeError,
+    clean_name,
     entity_actions,
     guest_attributes,
     guest_entity,
@@ -311,6 +312,33 @@ def test_guest_entity_shape() -> None:
         },
         "actions": ["set_temperature", "set_hvac_mode", "turn_on", "turn_off"],
     }
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ("H2C_0123456789ABCDE Chamber light", "H2C Chamber light"),
+        ("H2C_0123456789ABCDE_AMS_1", "H2C AMS 1"),
+        ("GE Air Conditioner A1B2C3D4E5F6 A1B2C3D4E5F6 Climate", "GE Air Conditioner Climate"),
+        ("Front Door Front Door Lock", "Front Door Lock"),
+        ("Back Door Back door Back Door Lock", "Back Door Lock"),
+        ("Kitchen Door Bedroom Door", "Kitchen Door Bedroom Door"),
+        # A word is not a serial number, nor is a short code or a name of one word.
+        ("DEADBEEF lamp", "DEADBEEF lamp"),
+        ("MASTERBEDROOM lamp 2", "MASTERBEDROOM lamp 2"),
+        ("Zone 2024 WX500", "Zone 2024 WX500"),
+        ("Satellite1", "Satellite1"),
+        ("0123456789ABCDE", "0123456789ABCDE"),
+        # Never nothing at all.
+        ("0123456789AB 0123456789AB", "0123456789AB 0123456789AB"),
+        ("", ""),
+    ],
+)
+def test_guests_read_names_without_serial_numbers(raw: str, clean: str) -> None:
+    """The same rule as the app's own names (HomeBuilder.prettify)."""
+    assert clean_name(raw) == clean
+    entity = guest_entity("light.a", name=raw, state="on", attributes={}, area_id=None)
+    assert entity["name"] == clean
 
 
 # --- action translation ------------------------------------------------------------------

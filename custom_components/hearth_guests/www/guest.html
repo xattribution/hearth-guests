@@ -441,9 +441,9 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     if (ms <= 0) return "ending now";
     var mins = Math.ceil(ms / 60000);
     var d = Math.floor(mins / 1440), hrs = Math.floor((mins % 1440) / 60), m = mins % 60;
-    if (d > 0) return d + "d " + hrs + "h left";
-    if (hrs > 0) return hrs + "h " + m + "m left";
-    return m + "m left";
+    if (d > 0) return d + (d === 1 ? " day " : " days ") + hrs + " hr left";
+    if (hrs > 0) return hrs + " hr " + m + " min left";
+    return m + " min left";
   }
 
   function renderHeader() {
@@ -500,7 +500,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
   }
 
   function retryButton(label) {
-    return h("button", { class: "btn primary", type: "button", onclick: restart }, label || "Try again");
+    return h("button", { class: "btn primary", type: "button", onclick: restart }, label || "Try Again");
   }
 
   function showEnded(reason) {
@@ -725,7 +725,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
         var on = e.state === "on";
         var pct = e.attributes[levelAttr];
         top.name.textContent = e.name;
-        top.status.textContent = unavailable(e) ? "Unavailable"
+        top.status.textContent = unavailable(e) ? "No Response"
           : on ? (typeof pct === "number" && levelAction ? "On · " + pct + "%" : "On") : "Off";
         el.classList.toggle("on", on);
         el.classList.toggle("unavailable", unavailable(e));
@@ -757,7 +757,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
     function paint(e) {
       var locked = e.state === "locked" || e.state === "locking";
       top.name.textContent = e.name;
-      top.status.textContent = armed ? "Tap again to unlock" : unavailable(e) ? "Unavailable" : (LABELS[e.state] || titleCase(e.state));
+      top.status.textContent = armed ? "Tap again to unlock" : unavailable(e) ? "No Response" : (LABELS[e.state] || titleCase(e.state));
       setIcon(top.bubble, locked ? "lock" : "unlock");
       el.classList.toggle("on", !locked && !unavailable(e));
       el.classList.toggle("unavailable", unavailable(e));
@@ -843,7 +843,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       var heating = action === "heating" || (!action && e.state === "heat");
       top.name.textContent = e.name;
       var parts = [];
-      parts.push(unavailable(e) ? "Unavailable" : action ? titleCase(action) : (MODE_LABELS[e.state] || titleCase(e.state)));
+      parts.push(unavailable(e) ? "No Response" : action ? titleCase(action) : (MODE_LABELS[e.state] || titleCase(e.state)));
       if (typeof a.current_temperature === "number") parts.push("Now " + fmt(a.current_temperature, e));
       top.status.textContent = parts.join(" · ");
       el.classList.toggle("cool", cooling);
@@ -901,7 +901,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       update: function (e) {
         var pos = e.attributes.current_position;
         top.name.textContent = e.name;
-        top.status.textContent = unavailable(e) ? "Unavailable"
+        top.status.textContent = unavailable(e) ? "No Response"
           : titleCase(e.state) + (typeof pos === "number" && e.state === "open" ? " · " + pos + "%" : "");
         el.classList.toggle("on", e.state === "open" || e.state === "opening");
         el.classList.toggle("unavailable", unavailable(e));
@@ -949,7 +949,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
         var playing = e.state === "playing";
         var off = e.state === "off" || e.state === "standby";
         top.name.textContent = e.name;
-        top.status.textContent = unavailable(e) ? "Unavailable" : titleCase(e.state);
+        top.status.textContent = unavailable(e) ? "No Response" : titleCase(e.state);
         var title = [a.media_title, a.media_artist].filter(Boolean).join(" — ");
         nowPlaying.textContent = title;
         nowPlaying.classList.toggle("hidden", !title || off);
@@ -996,7 +996,7 @@ h2 { margin: 0 0 12px 4px; font-size: 20px; font-weight: 700; letter-spacing: -0
       update: function (e) {
         top.name.textContent = e.name;
         var gone = e.state === "unavailable"; // "unknown" only means it was never run
-        if (!doneTimer || !el.classList.contains("on")) top.status.textContent = gone ? "Unavailable" : "Scene";
+        if (!doneTimer || !el.classList.contains("on")) top.status.textContent = gone ? "No Response" : "Scene";
         run.disabled = gone;
       }
     };

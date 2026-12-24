@@ -558,7 +558,7 @@ async def test_public_ipv6_on_the_home_network(
     ]
 
     async def is_lan(remote: str, **headers: str) -> bool:
-        request = SimpleNamespace(remote=remote, headers=headers)
+        request = SimpleNamespace(remote=remote, headers=headers, host="192.168.1.5:8123")
         return await request_is_lan(hass, request)
 
     with patch(f"{VIEWS}.network.async_get_adapters", return_value=adapters):
@@ -571,6 +571,88 @@ async def test_public_ipv6_on_the_home_network(
             assert not await is_lan("2000:0:0:a::99")
     with patch(f"{VIEWS}.network.async_get_adapters", side_effect=RuntimeError):
         assert not await is_lan("2000:0:0:a::99")  # fails closed
+
+
+async def test_a_tunnel_is_not_the_lan(
+    hass: HomeAssistant, entry: MockConfigEntry, ws: WsCall, hass_client_no_auth: Any
+) -> None:
+    """A tunnel connects from a local address, but the link it serves isn't a local one."""
+    pass_ = await _create(ws)
+    client = await hass_client_no_auth()
+    headers = _h(pass_["token"])
+
+    async def status(path: str, host: str) -> int:
+        return (await client.get(path, headers={**headers, "Host": host})).status
+
+    assert await status(SESSION, "192.168.1.5:8123") == 200
+    assert await status("/hearth-guest", "homeassistant.local:8123") == 200
+    for path in (SESSION, "/hearth-guest", "/api/hearth_guests/app.json"):
+        assert await status(path, "tunnel.example.net") == 403
+        assert await status(path, "home.example.com") == 403
+
+    # The same domain, once it is Home Assistant's own internal URL (a router that answers for it).
+    hass.config.internal_url = "https://home.example.com:8123"
+    assert await status(SESSION, "home.example.com") == 200
+    assert await status(SESSION, "tunnel.example.net") == 403
+
+    # A pass that works away from home is meant for other addresses.
+    away = await _create(ws, name="Sitter", remote=True, duration_minutes=120)
+    resp = await client.get(SESSION, headers={**_h(away["token"]), "Host": "tunnel.example.net"})
+    assert resp.status == 200
+
+
+async def test_links_open_by_the_address_the_owner_chose(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    ws: WsCall,
+    hass_client_no_auth: Any,
+    hass_storage: dict[str, Any],
+) -> None:
+    """The home's own domain, once an admin makes a link with it, and only from the Wi-Fi."""
+    pass_ = await _create(ws)
+
+    async def is_lan(host: str, remote: str = "192.168.1.57", **headers: str) -> bool:
+        return await request_is_lan(
+            hass, SimpleNamespace(remote=remote, headers=headers, host=host)
+        )
+
+    # Asking by a name, with a pass that works or without, doesn't make it the home's.
+    client = await hass_client_no_auth()
+    for headers in ({}, _h(pass_["token"])):
+        resp = await client.get(SESSION, headers={**headers, "Host": "home.example.com"})
+        assert resp.status == 403
+    assert not await is_lan("home.example.com")
+
+    msg = await ws({"type": "hearth_guests/passes/list", "base_url": "https://home.example.com"})
+    assert msg["result"]["passes"][0]["link"].startswith("https://home.example.com/hearth-guest#")
+    await _create(ws, name="Alex", base_url="https://example.duckdns.org:8123/")
+    for _ in range(2):  # Also after a restart.
+        assert await is_lan("home.example.com")
+        assert await is_lan("HOME.example.com:443")
+        assert await is_lan("example.duckdns.org:8123")
+        assert not await is_lan("tunnel.example.net")
+        # A visitor from the internet, by the same address.
+        assert not await is_lan("home.example.com", "203.0.113.9")
+        # A tunnel under that name ends on this machine, or in one of its add-ons.
+        assert not await is_lan("home.example.com", "127.0.0.1")
+        assert not await is_lan("home.example.com", "172.30.33.4")
+        with patch(f"{VIEWS}.is_cloud_connection", return_value=True):
+            assert not await is_lan("home.example.com")
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert hass_storage["hearth_guests"]["data"]["link_hosts"] == [
+        "home.example.com",
+        "example.duckdns.org",
+    ]
+
+    # Local addresses need no remembering, and only the newest of the others are kept.
+    for base_url in ("http://192.168.1.5:8123", "http://homeassistant.local:8123", None, "nonsense"):
+        await ws({"type": "hearth_guests/passes/list", "base_url": base_url})
+    assert len(entry.runtime_data.link_hosts) == 2
+    for number in range(8):
+        await ws({"type": "hearth_guests/passes/list", "base_url": f"https://{number}.example.com"})
+    assert not await is_lan("home.example.com")
+    assert await is_lan("0.example.com") and await is_lan("7.example.com")
 
 
 async def test_remote_passes(

@@ -1,7 +1,8 @@
-"""LAN address check for guest endpoints.
+"""LAN check for guest endpoints: who is asking, and by which address.
 
-Pure Python, no Home Assistant imports. The Nabu Casa cloud check and the adapter list need
-Home Assistant and live in views.py; this module only classifies addresses.
+Pure Python, no Home Assistant imports. The Nabu Casa cloud check, the adapter list and the
+internal URL need Home Assistant and live in views.py, and the addresses the owner chose live in
+hub.py; this module only classifies addresses.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 import ipaddress
 from typing import Any
+from urllib.parse import urlsplit
 
 # One link is a /64. A shorter prefix is a whole delegation or a provider's network, which
 # strangers share.
@@ -28,6 +30,20 @@ LAN_NETWORKS = tuple(
         "fe80::/10",
         "::1/128",
     )
+)
+
+# Names that only ever lead somewhere on a local network: the internet's DNS doesn't have them,
+# or a router's maker keeps them for the devices behind its routers (the last line).
+LAN_SUFFIXES = (
+    *(".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain"),
+    *(".intranet", ".private", ".corp"),
+    *(".fritz.box", ".attlocal.net", ".speedport.ip"),
+)
+
+# Where Home Assistant OS runs its add-ons. No phone is ever on it.
+ADDON_NETWORKS = (
+    ipaddress.ip_network("172.30.32.0/23"),
+    ipaddress.ip_network("fd0c:ac1e:2100::/48"),
 )
 
 # Set by a proxy: the address is then what the proxy says, not who connected.
@@ -63,6 +79,73 @@ def is_lan_address(
     if address is None:
         return False
     return any(address in network for network in (*LAN_NETWORKS, *home))
+
+
+def _hostname(host: str | None) -> str:
+    """The lower-case name or address in a Host header, without port, brackets or final dot.
+
+    An address comes out as Python writes it, so that two spellings of one compare equal.
+    """
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:].partition("]")[0]
+    elif host.count(":") == 1:
+        host = host.partition(":")[0]
+    host = host.rstrip(".")
+    address = _parse(host)
+    return host if address is None else str(address)
+
+
+def url_host(url: str | None) -> str | None:
+    """The host in an http(s) address, as `names_host` compares it; None when it has none."""
+    try:
+        parts = urlsplit((url or "").strip())
+        host = _hostname(parts.netloc.rpartition("@")[2])
+    except ValueError:
+        return None
+    return host if host and parts.scheme in ("http", "https") else None
+
+
+def is_lan_host(
+    host: str | None, home: Iterable[ipaddress.IPv6Network] = ()
+) -> bool:
+    """True when a Host header can only be a local address: a LAN or `home` one, or a local name.
+
+    A tunnel (ssh -R, frp, a container's port proxy) connects from a local address whoever is
+    at the other end, but the browser at that end still says which address it opened. Any other
+    name may be the internet's too, and is the home's only when the owner says so (`names_host`).
+    """
+    name = _hostname(host)
+    if not name:
+        return False
+    if _parse(name) is not None:
+        return is_lan_address(name, home)
+    return "." not in name or name.endswith(LAN_SUFFIXES)
+
+
+def names_host(host: str | None, hosts: Iterable[str | None]) -> bool:
+    """True when a Host header names one of `hosts` (from `url_host`)."""
+    name = _hostname(host)
+    return bool(name) and name in hosts
+
+
+def is_this_machine(
+    remote: str | None, adapters: Iterable[Mapping[str, Any]]
+) -> bool:
+    """True when a connection comes from the machine Home Assistant runs on, add-ons included.
+
+    That is where a tunnel that ends on it connects from, and where no guest's phone is.
+    """
+    address = _parse(remote)
+    if address is None or address.is_loopback:
+        return True
+    if any(address in network for network in ADDON_NETWORKS):
+        return True
+    return any(
+        address == _parse(item.get("address"))
+        for adapter in adapters
+        for item in (*(adapter.get("ipv4") or ()), *(adapter.get("ipv6") or ()))
+    )
 
 
 def home_networks(

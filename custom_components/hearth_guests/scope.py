@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import math
+import string
 from typing import Any
 
 from .const import (
@@ -349,6 +350,9 @@ _PASSTHROUGH_NUMBERS = (
 )
 _PASSTHROUGH_STRINGS = ("hvac_action", "media_title", "media_artist", "icon")
 
+_HEX_CHARACTERS = frozenset("0123456789ABCDEF")
+_SERIAL_CHARACTERS = _HEX_CHARACTERS | frozenset(string.ascii_uppercase)
+
 
 def _finite(value: Any) -> int | float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
@@ -389,6 +393,38 @@ def guest_attributes(
     return out
 
 
+def _is_serial(word: str) -> bool:
+    """True for "0123456789AB" or "0123456789ABCDE": hex from 8 characters, or letters and digits."""
+    if len(word) < 8 or not _SERIAL_CHARACTERS.issuperset(word):
+        return False
+    digits = sum(char.isdigit() for char in word)
+    if digits and _HEX_CHARACTERS.issuperset(word):
+        return True
+    return len(word) >= 10 and digits >= 3 and len(word) - digits >= 2
+
+
+def _once_each(words: list[str]) -> list[str]:
+    """Without a phrase that directly repeats: "Front Door Front Door Lock" is "Front Door Lock"."""
+    folded = [word.casefold() for word in words]
+    for size in range(1, len(words) // 2 + 1):
+        for start in range(len(words) - 2 * size + 1):
+            middle, end = start + size, start + 2 * size
+            if folded[start:middle] == folded[middle:end]:
+                return _once_each(words[:middle] + words[end:])
+    return words
+
+
+def clean_name(name: str) -> str:
+    """The name as the owner's app shows it (HomeBuilder.prettify), for guests to read.
+
+    Integrations bake serial numbers and MAC addresses into names, which a guest shouldn't see.
+    """
+    if " " not in name and "_" not in name:
+        return name
+    words = [word for word in name.replace("_", " ").split() if not _is_serial(word)]
+    return " ".join(_once_each(words)) or name
+
+
 def guest_entity(
     entity_id: str,
     *,
@@ -402,7 +438,7 @@ def guest_entity(
     domain = split_entity_id(entity_id)[0]
     return {
         "entity_id": entity_id,
-        "name": name,
+        "name": clean_name(name),
         "domain": domain,
         "area_id": area_id,
         "state": state,

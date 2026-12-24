@@ -21,8 +21,9 @@ integration's `const.py` and in the app's `data/guests/GuestModels.kt`.
   `hearth_guests_pass_expired` bus event. Expired passes stay listed so the owner can renew
   them. They are purged 30 days after expiry.
 - **LAN only** (default, option `lan_only`): guest endpoints, the landing page and the APK
-  download refuse requests that do not come from a private, link-local or loopback address.
-  They also refuse requests that come through Nabu Casa cloud. Owner endpoints are normal
+  download refuse requests that do not come from a private, link-local or loopback address, or
+  that were not made to an address of the home's (the `Host` header; see "Guest API"). They also
+  refuse requests that come through Nabu Casa cloud. Owner endpoints are normal
   authenticated HA endpoints and work wherever HA works.
 - **Away from home** (per pass, `remote: true`, feature `remote_passes`): that pass also works
   off the LAN, typically through Nabu Casa or another external URL. While no usable remote pass
@@ -153,6 +154,12 @@ Notes on these commands:
   the end that `duration_minutes`, `update` or `extend` gives); a time without an offset is UTC.
   Names are 1–64 characters. Invalid input fails with error code `invalid_format`; an unknown
   `pass_id` with `not_found`.
+- **`base_url`**: the address to make links with, `http(s)://host[:port]`. Send one only when it
+  is the owner's own choice or the home's address on its Wi-Fi: the integration remembers its host
+  as an address of the home that guests may open (the newest eight that aren't local anyway; see
+  "Guest API"). To check an address, send it with `passes/list` and then open
+  `<base_url>/api/hearth_guests/app.json` from a phone on the Wi-Fi: anything but 403 `lan_only`
+  from the integration means that guests get in.
 - **`extend`**: adds the minutes to `max(now, expires_at)`. If the result is in the past, the
   pass expires now. A permanent pass stays permanent.
 
@@ -173,6 +180,21 @@ endpoints return 503 `{"error": "not_loaded"}`.
 applies to direct connections only: a request with a forwarding header (`Forwarded`,
 `X-Forwarded-For`, `X-Real-IP`, `Via`) is judged by the first rule alone. Requests that arrive
 through Home Assistant Cloud are never on the LAN.
+
+The address the request was made to must be the home's too, because a tunnel (`ssh -R`, frp, a
+container's port proxy) connects from a local address whoever is at the other end. The `Host`
+header has to name one of these:
+
+- an address from the "On the LAN" paragraph;
+- a name without dots, or one under `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`,
+  `.localdomain`, `.intranet`, `.private`, `.corp`, `.fritz.box`, `.attlocal.net` or `.speedport.ip`;
+- the host of Home Assistant's internal URL;
+- the host of a `base_url` an admin sent (see "Owner API"), such as the home's own domain. A tunnel
+  can have that name too, so this one doesn't count for a connection from Home Assistant's own
+  machine or its add-ons.
+
+A `Host` header can be forged, so this stops a link that got out from being opened through a
+tunnel, not someone who has the link and knows the setup.
 
 | method & path | auth | description |
 |---|---|---|
@@ -220,6 +242,9 @@ there is something to send, and when the pass has more than 64 streams open (its
   "actions": ["set_temperature", "set_hvac_mode", "turn_on", "turn_off"]
 }
 ```
+
+`name` is the entity's name as Foyer shows it to the owner: without the serial numbers and MAC
+addresses that integrations put in names, and without words that repeat.
 
 Attributes are whitelisted:
 

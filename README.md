@@ -50,6 +50,11 @@ The contract between the integration, the Foyer app and the web panel is in
   so restart Home Assistant if your internet provider changes the prefix. The IPv6 rule only
   counts for direct connections, not ones that came through a proxy. Requests that arrive through
   Home Assistant Cloud (Nabu Casa remote UI) are refused even though they come from a local socket.
+  The address in the link has to be your home's too: an IP address on your network, a name such as
+  `homeassistant.local` or `homeassistant.fritz.box`, your internal URL, or the address you chose
+  for guest links in Foyer (your own domain, say). Any other is refused, because a tunnel to Home
+  Assistant looks local whoever is at the other end. The address you chose doesn't count for a
+  tunnel or proxy on Home Assistant's own machine that hides who is connecting.
   You can switch LAN only off under the integration's options, but you shouldn't.
 - **Away from home, per pass.** A pass marked "works away from home" (`remote`) also works
   through your external URL (Nabu Casa first), for a sitter who arrives before joining your
@@ -91,11 +96,11 @@ You need Home Assistant 2025.3 or newer (tested against 2026.2).
 
 ### From Foyer
 
-In the Foyer app, open **Settings → Guests**. Pick a preset (*Guest essentials*,
+In the Foyer app open **Settings → Home → Guests**, in Foyer for the web **Settings → Guests**. Pick a preset (*Guest essentials*,
 *Door & lights*, *House sitter*, *Just the lights*), narrow it to the rooms and devices you
 want, set an end time, and show the QR code. *Blinds & shades* covers blinds, shades and
-awnings; garage doors and gates only come with a pass that can also use *Locks*. From the same screen you can pause, extend,
-rotate or delete a pass, and see what guests did. Only Home Assistant admins can manage passes.
+awnings; garage doors and gates only come with a pass that can also use *Locks*. From the same screen you can pause, extend
+or delete a pass and see what guests did; the Foyer app can also give it a new code. Only Home Assistant admins can manage passes.
 
 ### The web panel
 
@@ -112,9 +117,10 @@ It updates live and falls back to polling if streaming isn't possible. Opening a
 the same tab switches to that pass. When the pass ends it says so: "Your access has ended — ask your
 host for a new code."
 
-The QR link uses the base URL Foyer sends when it asks for the pass, or else Home
-Assistant's internal URL. If the link points somewhere the guest's phone can't reach, set the
-local network URL under **Settings → System → Network** in Home Assistant.
+The QR link uses the address chosen in Foyer under **Settings → Guests → Link address**, or else
+Home Assistant's internal URL. Foyer tries an address when you save it and says so if guests can't
+use it. If you chose none and the link points somewhere the guest's phone can't reach, choose one,
+or set the local network URL under **Settings → System → Network** in Home Assistant.
 
 ### Sharing the Android app
 
@@ -129,12 +135,14 @@ owner, or anyone with a Home Assistant account), not for guests. Open
 `https://<your Home Assistant>/foyer/` in Safari, tap **Share → Add to Home Screen**, then sign
 in with your Home Assistant account. Use the address you use away from home (Home Assistant
 Cloud or your own HTTPS URL) so the icon works everywhere; HTTPS is needed for the offline app
-shell and update prompt.
+shell, the update prompt and talking to Ask.
 
 - The files are a static app shell with no data, so `/foyer/` needs no login and is **not** LAN
   only, like Home Assistant's own frontend files. The app then signs in with Home Assistant's own
-  OAuth and can do exactly what your Home Assistant user can. Guest passes never reach it.
-- It is sent with a strict Content-Security-Policy (no external requests at all),
+  OAuth and can do exactly what your Home Assistant user can: admins can manage guest passes
+  there, and a guest's pass opens nothing in it.
+- It is sent with a strict Content-Security-Policy (no requests to other sites; a live WebRTC camera
+  uses the STUN or TURN servers set in Home Assistant),
   `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. Only the files of the
   build are served; other paths get 404.
 - The app ships prebuilt in `custom_components/hearth_guests/www/foyer/`, so HACS updates bring

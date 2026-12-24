@@ -49,6 +49,7 @@ from .const import (
     EVENT_PASS_CREATED,
     EVENT_PASS_EXPIRED,
     LAST_SEEN_SAVE_DELAY,
+    LINK_HOSTS_MAX,
     PRESETS,
     SIGNAL_PASSES_CHANGED,
     STORAGE_DIR,
@@ -57,6 +58,7 @@ from .const import (
     URL_LANDING,
     VERSION,
 )
+from .netcheck import is_lan_host, url_host
 from .passes import STATUS_ACTIVE, STATUS_PAUSED, UNSET, Pass, PassBook, format_datetime
 from .ratelimit import ActionLimiter, BadTokenLimiter
 from .scope import (
@@ -131,6 +133,8 @@ class GuestHub:
         )
         self.book = PassBook()
         self.activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX)
+        # The hosts of the addresses the owner chose for links, oldest first (views.py).
+        self.link_hosts: deque[str] = deque(maxlen=LINK_HOSTS_MAX)
         self.limiter = BadTokenLimiter()
         self.action_limiter = ActionLimiter()
         self.apk = ApkStore(hass.config.path(".storage", STORAGE_DIR))
@@ -148,6 +152,9 @@ class GuestHub:
         self.book = PassBook.from_storage(data.get("passes", []))
         self.activity.extend(
             item for item in data.get("activity", []) if isinstance(item, dict)
+        )
+        self.link_hosts.extend(
+            host for host in data.get("link_hosts", []) if isinstance(host, str)
         )
         self.apk_meta = await self.hass.async_add_executor_job(self.apk.load_meta)
         if self._process_deadlines(dt_util.utcnow()):
@@ -175,7 +182,11 @@ class GuestHub:
         await self._async_save()
 
     def _data(self) -> dict[str, Any]:
-        return {"passes": self.book.to_storage(), "activity": list(self.activity)}
+        return {
+            "passes": self.book.to_storage(),
+            "activity": list(self.activity),
+            "link_hosts": list(self.link_hosts),
+        }
 
     async def _async_save(self) -> None:
         await self.store.async_save(self._data())
@@ -332,6 +343,19 @@ class GuestHub:
         }
 
     # --- owner view of passes --------------------------------------------------------
+
+    @callback
+    def remember_link_host(self, base_url: str | None) -> None:
+        """Keep the address an owner makes links with: guests may open those by that name.
+
+        Only ever from an owner's command, never from what a guest's request says about itself.
+        Old ones stay for the links already handed out.
+        """
+        host = url_host(base_url)
+        if host is None or is_lan_host(host) or host in self.link_hosts:
+            return
+        self.link_hosts.append(host)
+        self._schedule_save(0)
 
     def link(self, token: str, base_url: str | None) -> str | None:
         """The landing URL encoded in the QR."""

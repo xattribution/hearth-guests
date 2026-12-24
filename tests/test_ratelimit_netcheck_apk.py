@@ -10,7 +10,14 @@ import pytest
 
 from hearth_guests.apk import ApkError, ApkStore
 from hearth_guests.const import ACTION_BURST, ACTION_RATE, APK_MAX_CHUNK, APK_MAX_SIZE
-from hearth_guests.netcheck import home_networks, is_lan_address
+from hearth_guests.netcheck import (
+    home_networks,
+    is_lan_address,
+    is_lan_host,
+    is_this_machine,
+    names_host,
+    url_host,
+)
 from hearth_guests.ratelimit import ActionLimiter, BadTokenLimiter
 
 
@@ -165,6 +172,95 @@ def test_public_ipv6_on_the_home_network_is_lan() -> None:
     assert not is_lan_address("2001:4860:4860::8888", home)
     assert not is_lan_address("8.8.8.8", home)
     assert not is_lan_address(None, home)
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "192.168.1.5:8123",
+        "10.0.0.5",
+        "127.0.0.1:8123",
+        "[fd00::5]:8123",
+        "[fe80::1%25eth0]:8123",
+        "[2000:0:0:a::5]:8123",
+        "homeassistant.local:8123",
+        "HomeAssistant.Local.",
+        "ha.lan",
+        "ha.home.arpa",
+        "homeassistant:8123",
+        "localhost",
+        "homeassistant.fritz.box:8123",
+        "homeassistant.attlocal.net:8123",
+        "homeassistant.speedport.ip:8123",
+        "ha.intranet",
+    ],
+)
+def test_lan_hosts(host: str) -> None:
+    """Local addresses, and names that only exist on a local network."""
+    assert is_lan_host(host, home_networks([_adapter((HOME, 64))]))
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        None,
+        "",
+        ":8123",
+        "home.example.com",
+        "abcdef.ui.nabu.casa",
+        "tunnel.example.net:443",
+        "203.0.113.9:8123",
+        "[2000:0:0:b::5]:8123",
+        "192.168.1.5.example.com",
+        "local.example.com",
+        "evil.example.com#.local.example.com",
+        "attlocal.net.example.com",
+        "myfritz.box",
+    ],
+)
+def test_hosts_that_are_not_lan(host: str | None) -> None:
+    """External, cloud and tunnel addresses, however the request got here."""
+    assert not is_lan_host(host, home_networks([_adapter((HOME, 64))]))
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://home.example.com", "home.example.com"),
+        ("https://home.example.com:8123/", "HOME.example.com.:443"),
+        ("HTTP://Home.Example.com/lovelace?x=1", "home.example.com"),
+        (" https://user@home.example.com ", "home.example.com"),
+        ("http://203.0.113.9:8123", "203.0.113.9"),
+        ("http://[2000:0:0:b:0::5]:8123", "[2000:0:0:b::5]:8123"),
+    ],
+)
+def test_a_url_names_its_host(url: str, host: str) -> None:
+    """However the address was written down and whatever port or case the browser sends."""
+    assert names_host(host, [None, url_host(url)])
+    assert not names_host("tunnel.example.net", [None, url_host(url)])
+
+
+@pytest.mark.parametrize(
+    "url", [None, "", "home.example.com", "ftp://home.example.com", "https://", "http://[::1", "//x"]
+)
+def test_urls_without_a_host(url: str | None) -> None:
+    """Nothing to match, and an empty Host header doesn't match that either."""
+    assert url_host(url) is None
+    assert not names_host("", [url_host(url)])
+    assert not names_host(None, [url_host(url)])
+
+
+def test_this_machine() -> None:
+    """Loopback, Home Assistant's own addresses and its add-ons; not a phone on the Wi-Fi."""
+    adapters = [_adapter((HOME, 64)), {"name": "lo", "enabled": False}]
+    for remote in ("127.0.0.1", "::1", "192.168.1.5", "::ffff:192.168.1.5", HOME):
+        assert is_this_machine(remote, adapters)
+    for addon in ("172.30.33.4", "fd0c:ac1e:2100::4"):
+        assert is_this_machine(addon, adapters)
+    # Who can't be told apart isn't taken for a guest.
+    assert is_this_machine(None, adapters)
+    for remote in ("192.168.1.57", "192.168.1.1", "2000:0:0:a::99", "172.17.0.2"):
+        assert not is_this_machine(remote, adapters)
 
 
 def test_only_real_home_networks_count() -> None:

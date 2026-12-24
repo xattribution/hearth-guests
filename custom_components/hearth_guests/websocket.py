@@ -51,7 +51,10 @@ def _with_hub(
 ) -> Callable[
     [HomeAssistant, websocket_api.ActiveConnection, dict[str, Any]], Awaitable[None]
 ]:
-    """Look up the hub and turn pass/scope errors into websocket errors."""
+    """Look up the hub, and turn pass/scope errors into websocket errors.
+
+    Every command that makes links names their address, which guests are then let in by.
+    """
 
     @wraps(func)
     async def wrapper(
@@ -63,6 +66,7 @@ def _with_hub(
         if hub is None:
             connection.send_error(msg["id"], ERR_NOT_LOADED, "Foyer Guests is not loaded")
             return
+        hub.remember_link_host(msg.get("base_url"))
         try:
             await func(hass, connection, msg, hub)
         except PassNotFound:

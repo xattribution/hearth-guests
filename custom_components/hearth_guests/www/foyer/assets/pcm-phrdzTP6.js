@@ -1,0 +1,1 @@
+var e=16e3;function t(e){if(e.length===0)return 0;let t=0;for(let n=0;n<e.length;n++)t+=(e[n]/32768)**2;let n=10*Math.log10(t/e.length+1e-9);return Math.max(0,Math.min(1,(n+55)/40))}export{t as n,e as t};
