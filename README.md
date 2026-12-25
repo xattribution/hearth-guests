@@ -242,4 +242,4 @@ CI runs both, plus hassfest and HACS validation (`.github/workflows/`).
 This repository is published automatically from the `hearth-guests/` folder of the private
 Foyer monorepo, where the Android app is developed against the same [`API.md`](API.md).
 Issues and pull requests are welcome here; changes are carried back by hand. Releases are
-cut automatically when `manifest.json`'s version changes.
+cut automatically when `manifest.json`'s version changes; [`CHANGELOG.md`](CHANGELOG.md) says what's new in each.

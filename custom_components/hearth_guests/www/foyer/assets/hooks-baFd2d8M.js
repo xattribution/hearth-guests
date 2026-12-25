@@ -1,0 +1,1 @@
+import{B as e,z as t}from"./connection-CjjYVX_B.js";function n(n){let[r,i]=t(()=>{try{return typeof matchMedia==`function`&&matchMedia(n).matches}catch{return!1}});return e(()=>{let e;try{e=matchMedia(n)}catch{return}let t=()=>i(e.matches);return t(),e.addEventListener(`change`,t),()=>e.removeEventListener(`change`,t)},[n]),r}var r=`(min-width: 1024px)`;export{n,r as t};
