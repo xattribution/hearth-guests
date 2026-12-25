@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0
+
+- Foyer for the web makes, changes and automates scenes, remembers what Ask is told (the same on all your devices,
+  if you want), says why something happened, and shows what a camera recorded in the last days. It opens at once
+  with the home as it last was, comes back to where you were, and has keys and two panes on a computer and an iPad.
+
 ## 0.7.0
 
 - Foyer for the web shares one arrangement of a home (favorites, hidden things, the order of rooms and of

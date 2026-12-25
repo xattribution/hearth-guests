@@ -1,0 +1,1 @@
+import{K as e}from"./connection-CgarOSiU.js";import{S as t,x as n}from"./index-C5bGk3e3.js";var r=e(null);function i(e){let r=e.target??void 0;return{icon:t(e.kind,r),accent:e.opensUp?`var(--warning)`:e.isLit?n(e.kind,r):`var(--text-2)`}}export{i as n,r as t};

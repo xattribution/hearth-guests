@@ -1,1 +1,0 @@
-import{N as e,d as t}from"./notify-DTKqsIe3.js";import{F as n}from"./ask-chat-BeCVrveY.js";var r=e(()=>(t.structureVersion.value,n(t.displayed)),(e,t)=>e.length===t.length&&e.every((e,n)=>e.id===t[n].id&&e.name===t[n].name));export{r as t};
