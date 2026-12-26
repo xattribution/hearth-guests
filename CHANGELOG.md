@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.9
+
+- Energy in Foyer for the web says what made the difference from the time before: "Bedroom AC +6.2 kWh · Dryer +2.4 kWh".
+- Ask answers "why did we use so much power yesterday?" and "what used more than last week?" without an AI, and after
+  "turn off the water" it knows what "turn it back on" is about.
+- Status has a notice when the smart plug of a freezer or a refrigerator is off, or when nothing has drawn power from it for
+  4 hours.
+
 ## 0.8.8
 
 - A water leak, smoke, gas or an alarm that went off is at the very top of Home in Foyer for the web. With a leak, Close Water
