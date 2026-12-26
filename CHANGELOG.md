@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2
+
+- Ask in Foyer for the web keeps your to-do lists by itself: "add milk and eggs to the shopping list", "cross off the
+  bread", "what's on my to-do list?". An answer's rows can be checked off right there. It works without
+  an AI, everything can be undone, and what's on a list stays in your home.
+
 ## 0.8.1
 
 - Foyer for the web takes what you ask while it's still answering: it waits its turn, and can be taken back. "Undo

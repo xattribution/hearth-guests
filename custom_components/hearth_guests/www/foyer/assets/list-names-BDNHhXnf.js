@@ -1,0 +1,1 @@
+var e=/\bshop|grocer|supermarket/i,t=t=>e.test(t);export{t};
