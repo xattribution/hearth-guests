@@ -1,1 +1,0 @@
-import{V as e}from"./days-DqKi1wiD.js";import{E as t,T as n}from"./index-C8Qn31Wl.js";var r=e(null);function i(e){let r=e.target??void 0;return{icon:t(e.kind,r),accent:e.opensUp?`var(--warning)`:e.isLit?n(e.kind,r):`var(--text-2)`}}export{i as n,r as t};

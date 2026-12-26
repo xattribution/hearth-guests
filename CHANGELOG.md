@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.10
+
+- Ask in Foyer for the web answers what happened, without an AI: "how long was the TV on yesterday?", "was the garage open last
+  night?", "how many times did the front door open today?", "was there any motion in the backyard?", "did anyone ring the
+  doorbell?", "how long did the AC run?", and "when did I get home?".
+- A notice in Status that one tap can end has the button for it: Lock, Close, Turn On for a freezer's plug, or Close Water
+  where something leaks.
+- Undo stands above the field in Ask and To-dos, where it covered it.
+- When something in Foyer for the web can't be drawn, the rest keeps working.
+
 ## 0.8.9
 
 - Energy in Foyer for the web says what made the difference from the time before: "Bedroom AC +6.2 kWh · Dryer +2.4 kWh".
