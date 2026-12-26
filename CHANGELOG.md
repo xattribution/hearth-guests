@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.5
+
+- Ask in Foyer for the web goes on from what it just answered, without an AI: "is the front door locked?", "and the garage?",
+  "since when?", "who did it?", or "how much power did we use this week?", "and last week?", "what used the most?".
+
 ## 0.8.4
 
 - Ask in Foyer for the web answers more by itself, without an AI: "how much power did we use this week?" and "what used the most?",
