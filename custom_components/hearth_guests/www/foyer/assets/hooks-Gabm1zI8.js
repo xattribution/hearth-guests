@@ -1,0 +1,1 @@
+import{I as e,P as t}from"./days-DqKi1wiD.js";import"./index-I27AqO-O.js";import{n,t as r}from"./writing-BhqhXL4C.js";var i=`(min-width: 1024px)`;function a(i){let[a,o]=t(()=>{let e=n(i);return typeof e==`string`?e:``});return[a,e(e=>o(t=>{let n=typeof e==`string`?e:e(t);return r(i,n.trim()?n:null),n}),[i])]}export{a as n,i as t};

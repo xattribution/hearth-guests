@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.3
+
+- Ask in Foyer for the web answers everyday questions by itself: "will it rain tonight?", with the hours or days drawn below
+  the answer, "how long has the garage been open?", "which batteries are low?", "who's home?", "is everything OK?", "what's
+  offline?" and "when is sunset?". It works without an AI.
+- Home in Foyer for the web shows the weather outside, and opens the forecast: the next 24 hours and the days ahead.
+
 ## 0.8.2
 
 - Ask in Foyer for the web keeps your to-do lists by itself: "add milk and eggs to the shopping list", "cross off the
