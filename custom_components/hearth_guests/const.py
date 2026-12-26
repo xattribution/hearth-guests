@@ -11,7 +11,7 @@ from typing import Final
 
 DOMAIN: Final = "hearth_guests"
 NAME: Final = "Foyer Guests"
-VERSION: Final = "0.8.5"
+VERSION: Final = "0.8.6"
 
 # Bump together with API.md and the app's GuestApi.kt.
 API_VERSION: Final = 1

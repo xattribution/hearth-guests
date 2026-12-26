@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.6
+
+- Energy in Foyer for the web has Now: what the home uses at this moment, where that comes from in a home with solar or a
+  battery, what's using the most, and the last three hours by five minutes: pick a bar to see what it was. It's there when power sensors are named in Home Assistant's energy settings, or are on the
+  same devices as the meters there.
+- Ask answers about it without an AI: "how much power are we using?", "what's using the most right now?", "how much is the dryer
+  using?", "are we sending any to the grid?", then "and today?".
+
 ## 0.8.5
 
 - Ask in Foyer for the web goes on from what it just answered, without an AI: "is the front door locked?", "and the garage?",
