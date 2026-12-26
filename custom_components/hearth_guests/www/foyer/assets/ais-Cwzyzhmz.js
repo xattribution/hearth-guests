@@ -1,0 +1,1 @@
+import{O as e,o as t}from"./store-Av1NvrD7.js";import{X as n}from"./ask-chat-DeNDIy3u.js";var r=e(()=>(t.structureVersion.value,n(t.displayed)),(e,t)=>e.length===t.length&&e.every((e,n)=>e.id===t[n].id&&e.name===t[n].name));export{r as t};

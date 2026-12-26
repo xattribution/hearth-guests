@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.11
+
+- A thermostat in Foyer for the web shows how warm it was and when it heated or cooled, for the last day or, by day, the last
+  week.
+- Ask answers about several things at once, without an AI: "were the doors locked last night?", "was anything open
+  yesterday?", "were any lights on this morning?", and "how long did the AC run?" with more than one of them.
+- Ask knows the parts of a day: "will it rain tomorrow morning?", "how cold does it get Friday night?", "what's on this
+  afternoon?", and "and in the morning?" after another question.
+- Energy's Now says what it costs by the hour, by the price sensor in your energy settings or what a kWh came to today. Ask
+  answers "how much are we paying right now?" and "how much is the dryer costing right now?".
+
 ## 0.8.10
 
 - Ask in Foyer for the web answers what happened, without an AI: "how long was the TV on yesterday?", "was the garage open last
