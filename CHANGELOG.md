@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.8
+
+- A water leak, smoke, gas or an alarm that went off is at the very top of Home in Foyer for the web. With a leak, Close Water
+  closes your shutoff valve.
+- Ask does "turn off the water" and answers "is the water on?" without an AI.
+- A lamp that Lights While Away in the Android app turns on isn't said to have been left on.
+
 ## 0.8.7
 
 - The forecast in Foyer for the web shows a moon in the hours after sunset, where it had a sun.
