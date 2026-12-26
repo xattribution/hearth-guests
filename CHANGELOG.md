@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1
+
+- Foyer for the web takes what you ask while it's still answering: it waits its turn, and can be taken back. "Undo
+  that" right after unlocking a door waits until the door has unlocked, then locks it again.
+
 ## 0.8.0
 
 - Foyer for the web makes, changes and automates scenes, remembers what Ask is told (the same on all your devices,

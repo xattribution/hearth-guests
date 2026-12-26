@@ -1,1 +1,0 @@
-import{V as e,z as t}from"./connection-CgarOSiU.js";import"./index-C5bGk3e3.js";import{n,t as r}from"./writing-DzaRLL8b.js";var i=`(min-width: 1024px)`;function a(i){let[a,o]=t(()=>{let e=n(i);return typeof e==`string`?e:``});return[a,e(e=>o(t=>{let n=typeof e==`string`?e:e(t);return r(i,n.trim()?n:null),n}),[i])]}export{a as n,i as t};
