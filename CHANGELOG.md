@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.4
+
+- Ask in Foyer for the web answers more by itself, without an AI: "how much power did we use this week?" and "what used the most?",
+  with the chart or the devices below the answer, "what did water cost last month?", "when did Alex get home?", "how long
+  has Pat been away?". "Who unlocked the front door?" and "why is the porch light on?" say what set an automation off in plain
+  words, and name who unlocked a door that only has a sensor for opening.
+- A tile can be pressed as soon as it's there, also while a slow phone is still busy opening Foyer, and what was left
+  open at bedtime makes its room on Home smoothly.
+
 ## 0.8.3
 
 - Ask in Foyer for the web answers everyday questions by itself: "will it rain tonight?", with the hours or days drawn below
