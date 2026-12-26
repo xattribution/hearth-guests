@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.7
+
+- The forecast in Foyer for the web shows a moon in the hours after sunset, where it had a sun.
+
 ## 0.8.6
 
 - Energy in Foyer for the web has Now: what the home uses at this moment, where that comes from in a home with solar or a
